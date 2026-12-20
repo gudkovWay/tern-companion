@@ -1,0 +1,1080 @@
+use super::*;
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use gitlab::{
+    GitLabExecutor,
+    Verb::{self, *},
+};
+use p256::{
+    ecdsa::{Signature, SigningKey, signature::Signer},
+    pkcs8::EncodePublicKey,
+};
+use projects::Repo;
+use std::{collections::VecDeque, fs, os::unix::fs::PermissionsExt, sync::Mutex};
+use tower::ServiceExt;
+
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DEV: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const AUTH: &str = "Bearer private";
+const REGISTRY: &str = "version: 1\nrepos:\n  - id: demo\n    remote: 'https://git.example/group/sub/project.git'\n    default_branch: dev\n    path: /nonexistent/companion-test\n    forge: gitlab # only this entry can publish\n    linear: true\n  - {id: other, path: /no/github, forge: github, default_branch: main}\n";
+const MR: &str = "/v1/gitlab/mrs/demo/42/merge";
+const JOB: &str = "/v1/gitlab/jobs/demo/91/play";
+const TAG: &str = "/v1/gitlab/tags";
+
+#[derive(Default)]
+struct Mock {
+    steps: Mutex<VecDeque<(Verb, String, Value, Value)>>,
+    pushes: Mutex<Vec<(String, String)>>,
+}
+impl Mock {
+    fn expect(&self, verb: Verb, path: &str, body: Value, answer: Value) {
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back((verb, path.to_owned(), body, answer))
+    }
+    fn read(&self, path: &str, answer: Value) {
+        self.expect(Get, path, Value::Null, answer)
+    }
+    fn list(&self, path: &str, answer: Value) {
+        self.expect(List, path, Value::Null, answer)
+    }
+    fn done(&self) {
+        assert!(self.steps.lock().unwrap().is_empty());
+    }
+}
+#[async_trait]
+impl GitLabExecutor for Mock {
+    async fn api(&self, r: &Repo, verb: Verb, endpoint: &str, body: Value) -> Result<Value> {
+        assert_eq!(
+            r.coordinates().unwrap(),
+            ("git.example", "group/sub/project")
+        );
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected {verb:?} {endpoint}"));
+        assert_eq!((verb, endpoint, body), (step.0, step.1.as_str(), step.2));
+        Ok(step.3)
+    }
+    async fn push(&self, r: &Repo, cwd: &std::path::Path, branch: &str, sha: &str) -> Result<()> {
+        assert_eq!(cwd, r.path);
+        assert_eq!(r.id, "demo");
+        self.pushes
+            .lock()
+            .unwrap()
+            .push((branch.into(), sha.into()));
+        Ok(())
+    }
+}
+struct Fixture {
+    home: tempfile::TempDir,
+    route: Router,
+    mock: Arc<Mock>,
+    key: SigningKey,
+}
+#[test]
+fn stt_silence_is_explicit_and_never_inserts_noise_into_the_draft() {
+    for input in [
+        json!({"text":"  "}),
+        json!({"text":"noise","noSpeech":true}),
+    ] {
+        assert_eq!(
+            stt_result(StatusCode::OK, input).unwrap(),
+            json!({"text":"","noSpeech":true})
+        );
+    }
+    assert_eq!(
+        stt_result(StatusCode::OK, json!({"text":"Не."})).unwrap(),
+        json!({"text":"Не.","noSpeech":false})
+    );
+    let busy = json!({"ok":false,"error":"stt_busy"});
+    assert_eq!(
+        stt_result(StatusCode::SERVICE_UNAVAILABLE, busy.clone()).unwrap(),
+        busy
+    );
+}
+
+fn registration(key: &SigningKey) -> Value {
+    json!({"deviceId":"phone","publicKeySpkiB64":STANDARD.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes())})
+}
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_gateway(None).await
+    }
+    async fn with_gateway(gateway: Option<Arc<rewrite::Gateway>>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        let mock = Arc::new(Mock::default());
+        let app = Service::new(
+            home.path().into(),
+            "private".into(),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            mock.clone(),
+        )
+        .unwrap();
+        let fixture = Self {
+            home,
+            route: router(app, gateway),
+            mock,
+            key: SigningKey::from_slice(&[7; 32]).unwrap(),
+        };
+        fixture
+            .call("/v1/auth/register-device", registration(&fixture.key), 200)
+            .await;
+        fixture
+    }
+    fn checkout(&self) -> (PathBuf, String) {
+        let path = self.home.path().join("checkout");
+        fs::create_dir(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&path)
+                .env_clear()
+                .env("HOME", self.home.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "DEV-topic"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://git.example/group/sub/project.git",
+        ]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        fs::write(
+            self.home.path().join(".config/agents/work-repos.yaml"),
+            REGISTRY.replace("/nonexistent/companion-test", path.to_str().unwrap()),
+        )
+        .unwrap();
+        (path, sha)
+    }
+
+    async fn call(&self, path: &str, body: Value, status: u16) -> Value {
+        let out = self.request(path, body, status).await;
+        assert_eq!(out["ok"], status == 200);
+        out
+    }
+    async fn request(&self, path: &str, body: Value, status: u16) -> Value {
+        let request = Request::builder()
+            .uri(path)
+            .header("Authorization", AUTH)
+            .header("X-Pairing-Token", "pair");
+        let req = if body.is_null() {
+            request.body(Body::empty()).unwrap()
+        } else {
+            request
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let r = self.route.clone().oneshot(req).await.unwrap();
+        let code = r.status();
+        let out: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 8 * 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(code.as_u16(), status, "{path} {out}");
+        out
+    }
+    async fn signed(&self, action: &str, target: &str, sha: &str) -> Value {
+        let c = self
+            .call(
+                "/v1/auth/challenge",
+                json!({"deviceId":"phone","action":action,"targetId":target,"expectedHeadSha":sha}),
+                200,
+            )
+            .await;
+        let payload = format!("{}|{action}|{target}|{sha}", c["nonce"].as_str().unwrap());
+        assert_eq!(c["canonicalPayload"], payload);
+        assert!(c["expiresAt"].as_u64().unwrap() > 0);
+        let signature: Signature = self.key.sign(payload.as_bytes());
+        json!({"deviceId":"phone","expectedHeadSha":sha,"nonce":c["nonce"],"signatureDerB64":STANDARD.encode(signature.to_der().as_bytes())})
+    }
+    async fn merge_request(&self) -> Value {
+        self.signed("gitlab:merge_mr", "demo!42", SHA).await
+    }
+    async fn tag_request(&self) -> Value {
+        let mut t = self
+            .signed("gitlab:create_tag", "demo:release-1.0.1", DEV)
+            .await;
+        t["repo"] = json!("demo");
+        t["ref"] = json!("dev");
+        t["tagName"] = json!("release-1.0.1");
+        t
+    }
+}
+mod rewrite_api {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    const PATH: &str = "/v1/rewrite";
+
+    async fn serve(route: Router) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn offline_edits_over_authenticated_http_preserve_literals_and_do_not_force_changes() {
+        let f = Fixture::new().await;
+        let (port, server) = serve(f.route).await;
+        let url = format!("http://127.0.0.1:{port}{PATH}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for (mode, input, expected) in [
+            (
+                "fix",
+                "Эм, ну, поправь промт для Гиган, uh, не трогай API.",
+                "поправь промпт для GigaAM, не трогай API.",
+            ),
+            (
+                "fix",
+                "Промт: `это промт` и /tmp/промт\n```sh\necho промт\n```\n",
+                "Промпт: `это промт` и /tmp/промт\n```sh\necho промт\n```\n",
+            ),
+            (
+                "fix",
+                "Не меняй https://a/промт и промт.txt, --промт, my_промт",
+                "Не меняй https://a/промт и промт.txt, --промт, my_промт",
+            ),
+            (
+                "fix",
+                "Ну и как бы ты это сделал?",
+                "Ну и как бы ты это сделал?",
+            ),
+            (
+                "rephrase",
+                "Можешь проверить промт для Гиган?",
+                "Проверь промпт для GigaAM.",
+            ),
+            (
+                "rephrase",
+                "Could you please keep --dry-run?",
+                "Please keep --dry-run.",
+            ),
+            ("rephrase", "Можешь не менять v1?", "Можешь не менять v1?"),
+        ] {
+            let response = client
+                .post(&url)
+                .header("Authorization", AUTH)
+                .json(&json!({"text":input,"mode":mode}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = response.json::<Value>().await.unwrap();
+            assert!(body["latencyMs"].is_u64());
+            assert_eq!(
+                body,
+                json!({"text":expected,"changed":input!=expected,"latencyMs":body["latencyMs"]})
+            );
+        }
+        let denied = client
+            .post(&url)
+            .json(&json!({"mode":"fix","text":"private"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 401);
+        let browser = client
+            .post(&url)
+            .header("Authorization", AUTH)
+            .header("Origin", "https://example.org")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), 403);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_never_pass_options_to_the_backend() {
+        let f = Fixture::new().await;
+        for body in [
+            json!({"mode":"fix","text":"x","model":"attacker"}),
+            json!({"mode":"send","text":"x"}),
+            json!({"text":"x"}),
+            json!({"mode":"fix","text":null}),
+        ] {
+            assert_eq!(f.call(PATH, body, 400).await["error"], "invalid_request");
+        }
+        for text in [" \t\n", "a\0b"] {
+            assert_eq!(
+                f.call(PATH, json!({"mode":"fix","text":text}), 400).await["error"],
+                "invalid_text"
+            );
+        }
+        for len in [16385, 32769] {
+            assert_eq!(
+                f.call(PATH, json!({"mode":"fix","text":"a".repeat(len)}), 413)
+                    .await["error"],
+                "request_too_large"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_rephrase_uses_the_configured_model_and_rejects_drift_or_truncation() {
+        let backend = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer model-only");
+                assert_eq!(body["model"], "test-model");
+                assert_eq!(body["messages"][0]["role"], "system");
+                assert_eq!(body["messages"][1]["role"], "user");
+                assert_eq!(body["stream"], false);
+                assert!(body.get("tools").is_none());
+                let (output, reason) = match body["messages"][1]["content"].as_str().unwrap() {
+                    "Пожалуйста, не меняй промпт 42" => {
+                        ("Прошу, не меняй промпт 42", "stop")
+                    }
+                    "не меняй тег" => ("меняй тег", "stop"),
+                    "НЕ делай push" => ("делай push", "stop"),
+                    "не меняй тег 10" => ("не меняй тег 11", "stop"),
+                    "print /tmp/a" => ("print /tmp/b", "stop"),
+                    "long" => ("half", "length"),
+                    "busy" => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "error" => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(header::CONNECTION, "close")],
+                            "private provider info",
+                        )
+                            .into_response();
+                    }
+                    _ => panic!("unexpected model call"),
+                };
+                Json(json!({"choices":[{"message":{"content":output},"finish_reason":reason}]}))
+                    .into_response()
+            }),
+        );
+        let (port, server) = serve(backend).await;
+        let gateway = rewrite::Gateway::new(port, "test-model".into(), Some("model-only".into()));
+        let f = Fixture::with_gateway(Some(Arc::new(gateway))).await;
+        let request = |text: &str| json!({"mode":"rephrase","text":text});
+        let result = f
+            .request(PATH, request("Пожалуйста, не меняй промт 42"), 200)
+            .await;
+        assert_eq!(result["text"], "Прошу, не меняй промпт 42");
+        for text in [
+            "не меняй тег",
+            "НЕ делай push",
+            "не меняй тег 10",
+            "print /tmp/a",
+            "long",
+        ] {
+            assert_eq!(
+                f.call(PATH, request(text), 502).await["error"],
+                "rewrite_invalid_response"
+            );
+        }
+        assert_eq!(
+            f.call(PATH, request("busy"), 429).await["error"],
+            "rewrite_busy"
+        );
+        assert_eq!(
+            f.call(PATH, request("error"), 503).await,
+            json!({"ok":false,"error":"rewrite_unavailable"})
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            f.call(PATH, request("x"), 503).await["error"],
+            "rewrite_unavailable"
+        );
+        let edit = f
+            .request(PATH, json!({"text":"Гиган","mode":"fix"}), 200)
+            .await;
+        assert_eq!(edit["text"], "GigaAM");
+    }
+}
+mod pairing {
+    use super::*;
+    use std::time::Instant;
+
+    const CODE: &str = "002915";
+
+    fn enable(f: &mut Fixture, age: u64) {
+        let session = auth::Pairing::at(
+            Some("pair".into()),
+            Some(CODE),
+            Instant::now() - Duration::from_secs(age),
+        )
+        .unwrap();
+        let app = Service::new(
+            f.home.path().into(),
+            "private".into(),
+            session,
+            f.mock.clone(),
+        )
+        .unwrap();
+        f.route = router(app, None);
+    }
+
+    fn body(code: &str, key: &SigningKey) -> Value {
+        let mut r = registration(key);
+        r["code"] = json!(code);
+        r
+    }
+
+    async fn claim(f: &Fixture, body: Value) -> (u16, Value) {
+        let req = Request::post("/v1/auth/pair-claim")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = f.route.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let status = r.status().as_u16();
+        let reply: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        if status != 200 {
+            assert!(reply.get("bearerToken").is_none());
+        }
+        (status, reply)
+    }
+
+    #[tokio::test]
+    async fn private_control_only_opens_one_grant_and_never_clobbers_foreign_files() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut f = Fixture::new().await;
+        let dir = f.home.path().join(".config/tern-companion");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("control.sock");
+        let app = Service::new(
+            f.home.path().into(),
+            "private".into(),
+            auth::Pairing::new(None, None).unwrap(),
+            f.mock.clone(),
+        )
+        .unwrap();
+        f.route = router(app.clone(), None);
+        fs::write(&path, "owner").unwrap();
+        assert!(control::bind(&app).await.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "owner");
+        fs::remove_file(&path).unwrap();
+        drop(control::bind(&app).await.unwrap());
+        let socket = control::bind(&app).await.unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let service = tokio::spawn(control::serve(app, socket));
+        let mut bad = tokio::net::UnixStream::connect(&path).await.unwrap();
+        bad.write_all(b"PAIR 12345x\n").await.unwrap();
+        bad.shutdown().await.unwrap();
+        assert_eq!(bad.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(
+            claim(&f, body(CODE, &f.key)).await.1["error"],
+            "pairing_disabled"
+        );
+        let mut old = tokio::net::UnixStream::connect(&path).await.unwrap();
+        old.write_all(b"PAIR 002915\n").await.unwrap();
+        old.shutdown().await.unwrap();
+        let mut reply = String::new();
+        old.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "OK\n");
+        let output = tokio::process::Command::new("scripts/pair-open.py")
+            .env("HOME", f.home.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let code = stdout
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("Pair link: tern://cockpit-pair?code=")
+            .unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|c| c.is_ascii_digit()));
+        assert!(
+            stdout
+                == format!(
+                    "Pair code: {}-{}\nPair link: tern://cockpit-pair?code={code}\n",
+                    &code[..3],
+                    &code[3..]
+                )
+        );
+        assert!(!dir.join("pairing-code").exists());
+        if code != CODE {
+            assert_eq!(
+                claim(&f, body(CODE, &f.key)).await.1["error"],
+                "invalid_pairing_code"
+            );
+        }
+        let (status, response) = claim(&f, body(code, &f.key)).await;
+        assert_eq!(status, 200);
+        assert_eq!(response["bearerToken"], "private");
+        assert_eq!(
+            claim(&f, body(code, &f.key)).await.1["error"],
+            "pairing_disabled"
+        );
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn normalized_code_claims_once_without_bearer_and_closes_legacy_grant() {
+        let mut f = Fixture::new().await;
+        enable(&mut f, 0);
+        let dir = f.home.path().join(".config/tern-companion");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("pairing-code");
+        fs::write(&file, CODE).unwrap();
+        let mut req = body(" 0 02-915 ", &f.key);
+        req["deviceId"] = json!("poco");
+        let result = claim(&f, req.clone()).await;
+        assert_eq!(
+            result,
+            (
+                200,
+                json!({"ok":true,"deviceId":"poco","bearerToken":"private"})
+            )
+        );
+        assert!(!file.exists());
+        let keys: Value = serde_json::from_slice(
+            &fs::read(
+                f.home
+                    .path()
+                    .join(".local/share/tern-companion/devices.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(keys["poco"], req["publicKeySpkiB64"]);
+        assert_eq!(
+            claim(&f, req).await,
+            (403, json!({"ok":false,"error":"pairing_disabled"}))
+        );
+        f.call("/v1/auth/register-device", registration(&f.key), 403)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn fifth_wrong_attempt_burns_grant_across_device_ids() {
+        let mut f = Fixture::new().await;
+        enable(&mut f, 0);
+        for (n, wrong) in ["102915", "0029150", "00291", "002_915", "000000"]
+            .iter()
+            .enumerate()
+        {
+            let mut r = body(wrong, &f.key);
+            r["deviceId"] = json!(format!("phone{n}"));
+            let (status, result) = claim(&f, r).await;
+            assert_eq!(status, 403);
+            assert_eq!(
+                result["error"],
+                if n == 4 {
+                    "pairing_locked"
+                } else {
+                    "invalid_pairing_code"
+                }
+            );
+        }
+        assert_eq!(
+            claim(&f, body(CODE, &f.key)).await.1["error"],
+            "pairing_disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_expired_and_legacy_first_never_return_bearer() {
+        let mut f = Fixture::new().await;
+        let req = body(CODE, &f.key);
+        assert_eq!(claim(&f, req.clone()).await.0, 403);
+        enable(&mut f, 600);
+        assert_eq!(claim(&f, req.clone()).await.1["error"], "pairing_disabled");
+        enable(&mut f, 0);
+        f.call("/v1/auth/register-device", registration(&f.key), 200)
+            .await;
+        assert_eq!(claim(&f, req.clone()).await.0, 403);
+        enable(&mut f, 590);
+        assert_eq!(claim(&f, req).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn strict_schema_validates_key_and_device_before_persistence() {
+        let mut f = Fixture::new().await;
+        enable(&mut f, 0);
+        for (field, v, code) in [
+            ("admin", json!(true), "invalid_request"),
+            ("code", json!(2915), "invalid_request"),
+            ("deviceId", json!("../x"), "invalid_device"),
+            ("publicKeySpkiB64", json!("AA=="), "invalid_public_key"),
+        ] {
+            let mut req = body(CODE, &f.key);
+            req[field] = v;
+            let (status, result) = claim(&f, req).await;
+            assert_eq!(status, 400);
+            assert_eq!(result["error"], code);
+        }
+        assert_eq!(claim(&f, body(CODE, &f.key)).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn explicit_rebind_revokes_old_key_and_pending_challenges() {
+        let mut f = Fixture::new().await;
+        enable(&mut f, 0);
+        let old = f.merge_request().await;
+        let replacement = SigningKey::from_slice(&[11; 32]).unwrap();
+        assert_eq!(claim(&f, body(CODE, &replacement)).await.0, 200);
+        assert_eq!(
+            f.call(MR, old, 409).await["error"],
+            "challenge_not_found_or_replayed"
+        );
+        f.call(MR, f.merge_request().await, 401).await;
+        f.key = replacement;
+        let repo = Service::new(
+            f.home.path().into(),
+            "private".into(),
+            auth::Pairing::new(None, None).unwrap(),
+            f.mock.clone(),
+        )
+        .unwrap();
+        f.route = router(repo, None);
+        let mut closed = mr();
+        closed["state"] = json!("closed");
+        f.mock.read("merge_requests/42", closed);
+        assert_eq!(
+            f.call(MR, f.merge_request().await, 409).await["error"],
+            "mr_not_mergeable"
+        );
+        f.mock.done();
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_have_exactly_one_winner() {
+        let mut f = Fixture::new().await;
+        enable(&mut f, 0);
+        let (a, b) = tokio::join!(claim(&f, body(CODE, &f.key)), claim(&f, body(CODE, &f.key)));
+        let mut statuses = [a.0, b.0];
+        statuses.sort();
+        assert_eq!(statuses, [200, 403]);
+    }
+}
+
+fn mr() -> Value {
+    json!({"iid":42,"state":"opened","source_branch":"DEV-topic","target_branch":"dev","draft":false,"title":"Title","source_project_id":4,"target_project_id":4,"sha":SHA,"head_pipeline":{"id":12,"sha":SHA,"status":"success"},"diff_refs":{"base_sha":DEV,"head_sha":SHA}})
+}
+fn job() -> Value {
+    json!({"id":91,"name":"deploy","stage":"production","status":"manual","commit":{"id":SHA}})
+}
+
+#[tokio::test]
+async fn registry_parsing_and_personal_repos_are_not_write_grants() {
+    let f = Fixture::new().await;
+    let personal = f.home.path().join(".config/tern-companion");
+    fs::create_dir(&personal).unwrap();
+    fs::write(personal.join("personal.yaml"),format!("version: 1\nrepos:\n  - id: mine\n    path: {}/dev/qol/workflow/mine\n    remote: https://git.example/a/b.git\n    forge: gitlab\n    default_branch: dev\n",f.home.path().display())).unwrap();
+    let result = f.call("/v1/projects", Value::Null, 200).await;
+    assert_eq!(result["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(result["projects"][0]["defaultBranch"], "dev");
+    assert_eq!(result["projects"][0]["inventoryError"], "git_error");
+    for id in ["mine", "other", "unknown"] {
+        f.call(&format!("/v1/gitlab/mrs?repo={id}"), Value::Null, 403)
+            .await;
+    }
+    fs::write(personal.join("personal.yaml"), "version: 1\nrepos: [broken").unwrap();
+    f.call("/v1/gitlab/mrs?repo=demo", Value::Null, 500).await;
+}
+#[tokio::test]
+async fn enrollment_is_guarded_immutable_private_and_persistent() {
+    let f = Fixture::new().await;
+    let path = f
+        .home
+        .path()
+        .join(".local/share/tern-companion/devices.json");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let key = SigningKey::from_slice(&[9; 32]).unwrap();
+    let mut second = registration(&key);
+    second["deviceId"] = json!("another-phone");
+    assert_eq!(
+        f.call("/v1/auth/register-device", second, 403).await["error"],
+        "pairing_disabled"
+    );
+    let reopened = Service::new(
+        f.home.path().into(),
+        "private".into(),
+        auth::Pairing::new(Some("pair".into()), None).unwrap(),
+        f.mock.clone(),
+    )
+    .unwrap();
+    let f = Fixture {
+        route: router(reopened, None),
+        ..f
+    };
+    f.call("/v1/auth/register-device", registration(&key), 409)
+        .await;
+    f.call(
+        "/v1/auth/register-device",
+        json!({"deviceId":"phone","publicKeySpkiB64":"AA=="}),
+        400,
+    )
+    .await;
+    // Invalid requests do not consume the fresh grant. A successful rebind does.
+    f.call("/v1/auth/register-device", registration(&f.key), 200)
+        .await;
+    f.call("/v1/auth/register-device", registration(&f.key), 403)
+        .await;
+    let reopened = Service::new(
+        f.home.path().into(),
+        "private".into(),
+        auth::Pairing::new(None, None).unwrap(),
+        f.mock.clone(),
+    )
+    .unwrap();
+    let f = Fixture {
+        route: router(reopened, None),
+        ..f
+    };
+    f.call("/v1/auth/register-device", registration(&key), 403)
+        .await;
+    f.merge_request().await;
+    for (uri, auth, code) in [
+        ("/v1/projects", "wrong", 401),
+        ("/v1/auth/register-device", AUTH, 403),
+    ] {
+        let req = Request::builder()
+            .uri(uri)
+            .method(if code == 401 { "GET" } else { "POST" })
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .body(Body::from(registration(&key).to_string()))
+            .unwrap();
+        assert_eq!(
+            f.route
+                .clone()
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            code
+        );
+    }
+}
+#[tokio::test]
+async fn tampering_device_action_target_sha_or_signature_fails_before_gitlab() {
+    let f = Fixture::new().await;
+    for (field, value, status) in [
+        ("deviceId", "other", 403),
+        ("expectedHeadSha", DEV, 403),
+        ("signatureDerB64", "AA==", 401),
+    ] {
+        let original = f.merge_request().await;
+        let mut s = original.clone();
+        s[field] = json!(value);
+        f.call(MR, s, status).await;
+        f.call(MR, original, 409).await;
+    }
+    let mut invalid = f.merge_request().await;
+    let sig: Signature = f.key.sign(b"not this payload");
+    invalid["signatureDerB64"] = json!(STANDARD.encode(sig.to_der().as_bytes()));
+    f.call(MR, invalid, 401).await;
+    f.call(MR, f.signed("gitlab:play_job", "demo!42", SHA).await, 403)
+        .await;
+    f.call(MR, f.signed("gitlab:merge_mr", "demo!43", SHA).await, 403)
+        .await;
+    f.call("/v1/auth/challenge",json!({"deviceId":"phone","action":"gitlab:merge_mr","targetId":"demo!42","expectedHeadSha":"deadbee"}),400).await;
+}
+#[tokio::test]
+async fn scoped_inventory_shares_list_cache_until_merge() {
+    let f = Fixture::new().await;
+    f.call("/v1/projects/missing", Value::Null, 404).await;
+    let (path, sha) = f.checkout();
+    let url = "/v1/projects/demo";
+    let (one, list) = tokio::join!(
+        f.call(url, Value::Null, 200),
+        f.call("/v1/projects", Value::Null, 200)
+    );
+    assert!(one["fetchedAt"].as_u64().unwrap() > 0);
+    assert_eq!(one["project"], list["projects"][0]);
+    assert_eq!(one["project"]["worktrees"][0]["headSha"], sha);
+    assert_eq!(one["project"]["worktrees"][0]["dirty"], false);
+    fs::write(path.join("new"), "payload").unwrap();
+    assert_eq!(f.call(url, Value::Null, 200).await, one);
+    f.mock.read("merge_requests/42", mr());
+    f.mock.expect(
+        Put,
+        "merge_requests/42/merge",
+        json!({"sha":SHA}),
+        json!({"iid":42,"state":"merged","target_branch":"dev","merge_commit_sha":SHA}),
+    );
+    f.mock
+        .read("repository/branches/dev", json!({"commit":{"id":DEV}}));
+    f.mock.list("repository/tags?per_page=100", json!([]));
+    f.call(MR, f.merge_request().await, 200).await;
+    assert_eq!(
+        f.call(url, Value::Null, 200).await["project"]["worktrees"][0]["dirty"],
+        true
+    );
+    f.mock.done();
+}
+
+#[tokio::test]
+async fn merge_proves_target_green_head_reads_dev_and_rejects_replay() {
+    let f = Fixture::new().await;
+    f.mock.read("merge_requests/42", mr());
+    f.mock.expect(
+        Put,
+        "merge_requests/42/merge",
+        json!({"sha":SHA}),
+        json!({"iid":42,"state":"merged","target_branch":"dev","merge_commit_sha":SHA}),
+    );
+    f.mock
+        .read("repository/branches/dev", json!({"commit":{"id":DEV}}));
+    f.mock.list(
+        "repository/tags?per_page=100",
+        json!([{"name":"release-1.3.8"},{"name":"v1.2.9"}]),
+    );
+    let body = f.merge_request().await;
+    let result = f.call(MR, body.clone(), 200).await;
+    assert_eq!(result["devHeadSha"], DEV);
+    assert_eq!(result["suggestedNextTag"], "release-1.3.9");
+    assert_eq!(
+        f.call(MR, body, 409).await["error"],
+        "challenge_not_found_or_replayed"
+    );
+    f.mock.done();
+}
+#[tokio::test]
+async fn merge_rejects_wrong_target_draft_closed_stale_or_non_green() {
+    let f = Fixture::new().await;
+    for (field, value, status, code) in [
+        ("target_branch", json!("main"), 403, "ref_not_allowed"),
+        ("draft", json!(true), 409, "mr_not_mergeable"),
+        ("state", json!("closed"), 409, "mr_not_mergeable"),
+        ("sha", json!(DEV), 409, "stale_head_sha"),
+        ("head_pipeline", Value::Null, 409, "pipeline_not_green"),
+        (
+            "head_pipeline",
+            json!({"sha":SHA,"status":"failed"}),
+            409,
+            "pipeline_not_green",
+        ),
+        (
+            "head_pipeline",
+            json!({"sha":DEV,"status":"success"}),
+            409,
+            "stale_head_sha",
+        ),
+    ] {
+        let mut item = mr();
+        item[field] = value;
+        f.mock.read("merge_requests/42", item);
+        assert_eq!(
+            f.call(MR, f.merge_request().await, status).await["error"],
+            code
+        );
+    }
+    f.mock.done();
+}
+#[tokio::test]
+async fn tags_pin_verified_dev_sha_and_fetch_only_matching_ci() {
+    let f = Fixture::new().await;
+    let mut t = f.tag_request().await;
+    t["ref"] = json!("main");
+    f.call(TAG, t, 403).await;
+    f.mock
+        .read("repository/branches/dev", json!({"commit":{"id":SHA}}));
+    f.call(TAG, f.tag_request().await, 409).await;
+    f.mock
+        .read("repository/branches/dev", json!({"commit":{"id":DEV}}));
+    f.mock.expect(
+        Post,
+        "repository/tags",
+        json!({"tag_name":"release-1.0.1","ref":DEV}),
+        json!({"name":"release-1.0.1","commit":{"id":DEV}}),
+    );
+    f.mock.read(&format!("pipelines?scope=tags&ref=release%2D1%2E0%2E1&sha={DEV}&order_by=id&sort=desc&per_page=1"),json!([{"id":555,"ref":"release-1.0.1","sha":DEV,"status":"running"}]));
+    assert_eq!(
+        f.call(TAG, f.tag_request().await, 200).await["pipeline"]["id"],
+        555
+    );
+    f.mock.done();
+}
+#[tokio::test]
+async fn pipeline_all_jobs_and_play_guards() {
+    let f = Fixture::new().await;
+    f.mock.read(
+        "pipelines/12",
+        json!({"id":12,"ref":"dev","sha":SHA,"status":"manual"}),
+    );
+    let mut jobs = vec![job(); 112];
+    jobs[0]["playable"] = json!(false);
+    f.mock.list(
+        "pipelines/12/jobs?include_retried=true&per_page=100",
+        Value::Array(jobs),
+    );
+    let p = f
+        .call("/v1/gitlab/pipelines/demo/12", Value::Null, 200)
+        .await;
+    assert_eq!(p["jobs"].as_array().unwrap().len(), 112);
+    assert_eq!(p["jobs"][0]["playable"], false);
+    assert_eq!(p["jobs"][1]["manual"], true);
+    for (field, value) in [
+        ("status", json!("running")),
+        ("playable", json!(false)),
+        ("commit", json!({"id":DEV})),
+    ] {
+        let mut j = job();
+        j[field] = value;
+        f.mock.read("jobs/91", j);
+        f.call(JOB, f.signed("gitlab:play_job", "demo#91", SHA).await, 409)
+            .await;
+    }
+    f.mock.read("jobs/91", job());
+    let mut started = job();
+    started["status"] = json!("pending");
+    f.mock.expect(Post, "jobs/91/play", Value::Null, started);
+    assert_eq!(
+        f.call(JOB, f.signed("gitlab:play_job", "demo#91", SHA).await, 200)
+            .await["status"],
+        "pending"
+    );
+    f.mock.done();
+}
+#[tokio::test]
+async fn push_challenge_checks_live_checkout_and_push_rechecks_after_signing() {
+    let f = Fixture::new().await;
+    let (path, sha) = f.checkout();
+    let target = "demo:branch:DEV-topic";
+    let challenge = |target: &str, head: &str| json!({"deviceId":"phone","action":"gitlab:push_mr","targetId":target,"expectedHeadSha":head});
+    let url = "/v1/auth/challenge";
+    for (id, head, status, error) in [
+        ("demo", &sha, 400, "invalid_target"),
+        ("other:branch:topic", &sha, 403, "repo_not_allowlisted"),
+        ("demo:branch:dev", &sha, 400, "invalid_branch"),
+        ("demo:branch:missing", &sha, 404, "worktree_not_found"),
+        (target, &DEV.to_owned(), 409, "stale_head_sha"),
+    ] {
+        let result = f.call(url, challenge(id, head), status).await;
+        assert_eq!(result, json!({"ok":false,"error":error}));
+    }
+    let mut req = f.signed("gitlab:push_mr", target, &sha).await;
+    req["repo"] = json!("demo");
+    req["branch"] = json!("DEV-topic");
+    fs::write(path.join("untracked"), "new").unwrap();
+    let dirty = json!({"ok":false,"error":"dirty_worktree"});
+    assert_eq!(f.call(url, challenge(target, &sha), 409).await, dirty);
+    assert_eq!(f.call("/v1/gitlab/push-mr", req, 409).await, dirty);
+    assert!(f.mock.pushes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn push_pins_branch_and_sha_creates_or_reuses_same_project_mr() {
+    let f = Fixture::new().await;
+    let (_, sha) = f.checkout();
+    let mut published = mr();
+    published["sha"] = json!(sha);
+    for branch in ["--force", "dev", "a;touch x", "../bad", "a:b"] {
+        let mut req = f.merge_request().await;
+        req["repo"] = json!("demo");
+        req["branch"] = json!(branch);
+        f.call("/v1/gitlab/push-mr", req, 400).await;
+    }
+    for create in [true, false] {
+        f.mock.list(
+            "merge_requests?state=opened&source_branch=DEV%2Dtopic&target_branch=dev&per_page=100",
+            if create {
+                json!([])
+            } else {
+                json!([published])
+            },
+        );
+        if create {
+            f.mock.expect(
+                Post,
+                "merge_requests",
+                json!({"source_branch":"DEV-topic","target_branch":"dev","title":"DEV-topic"}),
+                published.clone(),
+            );
+        }
+        let mut req = f
+            .signed("gitlab:push_mr", "demo:branch:DEV-topic", &sha)
+            .await;
+        req["repo"] = json!("demo");
+        req["branch"] = json!("DEV-topic");
+        assert_eq!(
+            f.call("/v1/gitlab/push-mr", req, 200).await["created"],
+            create
+        );
+    }
+    assert_eq!(
+        *f.mock.pushes.lock().unwrap(),
+        vec![("DEV-topic".to_string(), sha); 2]
+    );
+    f.mock.done();
+}
+#[tokio::test]
+async fn lists_mrs_and_never_labels_changed_diff_with_old_sha() {
+    let f = Fixture::new().await;
+    f.call("/v1/gitlab/mrs?repo=demo&state=bad", Value::Null, 400)
+        .await;
+    f.mock
+        .list("merge_requests?state=opened&per_page=100", json!([mr()]));
+    assert_eq!(
+        f.call("/v1/gitlab/mrs?repo=demo&state=opened", Value::Null, 200)
+            .await["mrs"][0]["headSha"],
+        SHA
+    );
+    for changed in [false, true] {
+        f.mock.read("merge_requests/42", mr());
+        f.mock.list(
+            "merge_requests/42/diffs?per_page=100",
+            json!([{"new_path":"a","old_path":"a","diff":"т".repeat(33000)}]),
+        );
+        let mut after = mr();
+        if changed {
+            after["sha"] = json!(DEV)
+        }
+        f.mock.read("merge_requests/42", after);
+        let diff = f
+            .call(
+                "/v1/gitlab/mrs/demo/42/diff",
+                Value::Null,
+                if changed { 409 } else { 200 },
+            )
+            .await;
+        if !changed {
+            assert_eq!(diff["truncated"], true);
+            assert_eq!(diff["files"][0]["diff"].as_str().unwrap().len(), 65536);
+        }
+    }
+    f.mock.done();
+}

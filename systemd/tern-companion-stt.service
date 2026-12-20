@@ -1,0 +1,20 @@
+[Unit]
+Description=Tern Companion offline GigaAM worker
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=%h/dev/qol/workflow/tern-companion
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+UnsetEnvironment=TERN_COMPANION_TOKEN TERN_PAIRING_TOKEN TERN_COMPANION_PAIRING_CODE
+ExecStart=%h/.config/worktrunk/projects/guarded-run --need 2G --wait 60 --runtime 0 -- ./stt-worker/gigaam_server.py --preload
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=75 124 137
+TimeoutStopSec=30
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

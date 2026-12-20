@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Loopback-only dictation worker. No network resolution or audio files."""
+import argparse
+import asyncio
+import gc
+import io
+import logging
+import os
+import struct
+import time
+import wave
+from email.message import Message
+from pathlib import Path
+
+os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+
+import numpy as np
+import onnx_asr
+import onnxruntime as ort
+from aiohttp import web
+
+MODEL = 'gigaam-v4-e2e-rnnt'
+RATE = 16000
+LIMIT = 8 * 1024 * 1024
+
+
+def snapshot(repo):
+    root = Path(os.environ.get('HF_HOME', Path.home() / '.cache/huggingface')) / 'hub'
+    for hub in (root, Path.home() / '.cache/huggingface/hub'):
+        cache = hub / ('models--istupakov--' + repo)
+        ref = cache / 'refs/main'
+        if ref.is_file():
+            path = cache / 'snapshots' / ref.read_text().strip()
+            if path.is_dir():
+                return path
+    raise FileNotFoundError(f'Missing local HF snapshot for {repo}')
+
+
+def decode(body, content_type, fmt):
+    mime = Message()
+    mime['Content-Type'] = content_type
+    kind = mime.get_content_type()
+    if fmt not in (None, 'pcm16le'):
+        raise ValueError('invalid_format')
+    if kind == 'audio/wav' and not fmt:
+        try:
+            with wave.open(io.BytesIO(body), 'rb') as wav:
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
+                    raise ValueError('unsupported_wav')
+                frames = wav.getnframes()
+                pcm = wav.readframes(frames)
+                if len(pcm) != frames * 2:
+                    raise ValueError('invalid_wav')
+        except (wave.Error, EOFError, struct.error, OverflowError, RuntimeError) as exc:
+            raise ValueError('invalid_wav') from exc
+    elif kind == 'audio/pcm' or (fmt == 'pcm16le' and kind == 'application/octet-stream'):
+        if mime.get_param('rate', '16000') != '16000' or mime.get_param('channels', '1') != '1':
+            raise ValueError('unsupported_pcm')
+        pcm = body
+    else:
+        raise ValueError('unsupported_media_type')
+    if len(pcm) % 2:
+        raise ValueError('invalid_audio')
+    return np.frombuffer(pcm, dtype='<i2').astype(np.float32) / np.float32(32768)
+
+
+class Engine:
+    def __init__(self, ttl):
+        self.ttl = ttl
+        self.model = self.vad = self.timer = None
+        self.busy = False
+        self.options = ort.SessionOptions()
+        self.options.intra_op_num_threads = 4
+        self.options.inter_op_num_threads = 1
+
+    def load(self):
+        if self.model is None:
+            self.model = onnx_asr.load_model(MODEL, snapshot('gigaam-v4-onnx'),
+                                            quantization='int8', sess_options=self.options,
+                                            providers=['CPUExecutionProvider'])
+
+        if self.vad is None:
+            self.vad = onnx_asr.load_vad('silero-vad', snapshot('silero-vad-onnx'),
+                                        sess_options=self.options, providers=['CPUExecutionProvider'])
+
+    def recognize(self, samples):
+        self.load()
+        start = time.monotonic()
+        # Silero's default 250 ms minimum drops short replies. On short recordings
+        # use it only as a presence detector, never as a crop or an end-of-turn cue.
+        options = dict(threshold=0.3, min_speech_duration_ms=32, speech_pad_ms=160,
+                       min_silence_duration_ms=350, max_speech_duration_s=18)
+        if not len(samples):
+            text = ''
+        elif len(samples) >= RATE * 18:
+            parts = self.model.with_vad(self.vad, **options).recognize(samples, batch_size=1)
+            text = ' '.join(part.text.strip() for part in parts if part.text.strip())
+        elif next(self.vad.segment(samples, **options), None) is not None:
+            text = self.model.recognize(samples).strip()
+        else:
+            text = ''
+        return {'ok': True, 'text': text, 'noSpeech': not text,
+                'durationMs': round(len(samples) * 1000 / RATE),
+                'inferenceMs': round((time.monotonic() - start) * 1000)}
+
+    def unload(self):
+        self.model = self.vad = self.timer = None
+        gc.collect()
+
+    def arm(self):
+        self.timer = asyncio.get_running_loop().call_later(self.ttl, self.unload)
+
+    async def health(self, request):
+        return web.json_response({'ok': True, 'model': MODEL, 'loaded': self.model is not None})
+
+    async def transcribe(self, request):
+        if 'Content-Encoding' in request.headers:
+            return error('unsupported_media_type', 415)
+        if self.busy:
+            return error('stt_busy', 429)
+        self.busy = True
+        deadline = asyncio.get_running_loop().time() + 35
+        inference = None
+        if self.timer:
+            self.timer.cancel()
+        try:
+            try:
+                async with asyncio.timeout(15):
+                    body = await request.read()
+                samples = decode(body, request.headers.get('Content-Type', 'application/octet-stream'),
+                                 request.query.get('format'))
+            except web.HTTPRequestEntityTooLarge:
+                return error('audio_too_large', 413)
+            except TimeoutError:
+                return error('upload_timeout', 408)
+            except ValueError as exc:
+                return error(str(exc), 415 if str(exc).startswith('unsupported') else 400)
+            # A request timeout cannot stop ONNX. Keep its slot until the thread
+            # actually finishes, even if the caller has already disconnected.
+            inference = asyncio.create_task(asyncio.to_thread(self.recognize, samples))
+            inference.add_done_callback(self.finished)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    return web.json_response(await asyncio.shield(inference))
+            except TimeoutError:
+                return error('stt_busy', 503)
+            except Exception:
+                return error('inference_failed', 503)
+        finally:
+            if inference is None:
+                self.finished(None)
+
+    def finished(self, task):
+        if task is not None and not task.cancelled() and task.exception() is not None:
+            logging.error('Offline inference failed: %s', type(task.exception()).__name__)
+        self.busy = False
+        self.arm()
+
+
+def error(code, status):
+    return web.json_response({'ok': False, 'error': code}, status=status)
+
+
+@web.middleware
+async def local_only(request, handler):
+    if 'Origin' in request.headers or request.host not in ('127.0.0.1:7391', 'localhost:7391'):
+        return error('forbidden', 403)
+    return await handler(request)
+
+
+async def application(args):
+    engine = Engine(args.idle_ttl)
+    if args.preload:
+        await asyncio.to_thread(engine.load)
+        engine.arm()
+    app = web.Application(client_max_size=LIMIT + 1, middlewares=[local_only],
+                          handler_args={'auto_decompress': False})
+    app.router.add_get('/health', engine.health)
+    app.router.add_post('/v1/stt', engine.transcribe)
+    return app
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--preload', action='store_true')
+    parser.add_argument('--idle-ttl', type=int, default=900, metavar='SECONDS')
+    options = parser.parse_args()
+    if options.idle_ttl < 1:
+        parser.error('idle TTL must be positive')
+    web.run_app(application(options), host='127.0.0.1', port=7391, access_log=None,
+                print=lambda msg: print(msg, flush=True))
