@@ -70,10 +70,117 @@ impl GitLabExecutor for Mock {
         Ok(())
     }
 }
+struct MockSystem {
+    hostname: String,
+    screen_on: Mutex<bool>,
+    noise_mode: Mutex<String>,
+    power_profile: Mutex<Option<String>>,
+    events: Mutex<Vec<String>>,
+    power_actions: Mutex<Vec<system::PowerAction>>,
+}
+
+impl Default for MockSystem {
+    fn default() -> Self {
+        Self {
+            hostname: "owl".into(),
+            screen_on: Mutex::new(true),
+            noise_mode: Mutex::new("whisper".into()),
+            power_profile: Mutex::new(Some("performance".into())),
+            events: Mutex::new(Vec::new()),
+            power_actions: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl system::SystemExecutor for MockSystem {
+    async fn stats(&self, _home: &std::path::Path) -> Result<system::SystemStats> {
+        Ok(system::SystemStats {
+            hostname: self.hostname.clone(),
+            uptime_secs: 4200,
+            cpu_pct: 12.5,
+            cpu_temp_c: Some(51.2),
+            gpu_temp_c: Some(44.0),
+            gpu_power_w: Some(25.4),
+            gpu_util_pct: Some(15),
+            gpu_fan_pct: Some(30),
+            nvme_temp_c: Some(41.5),
+            ram_used_mib: 12000,
+            ram_total_mib: 32000,
+            ram_pct: 38,
+            zram_used_mib: 1024,
+            power_profile: self.power_profile.lock().unwrap().clone(),
+            screen_on: *self.screen_on.lock().unwrap(),
+            noise_mode: self.noise_mode.lock().unwrap().clone(),
+            fans: vec![
+                system::FanInfo {
+                    channel: 1,
+                    role: "aio".into(),
+                    rpm: 1120,
+                    pwm_pct: 40,
+                    enable: 5,
+                },
+                system::FanInfo {
+                    channel: 5,
+                    role: "pump".into(),
+                    rpm: 2650,
+                    pwm_pct: 100,
+                    enable: 5,
+                },
+            ],
+            active_agents: 2,
+        })
+    }
+    async fn set_noise_mode(&self, _home: &std::path::Path, mode: &str) -> Result<()> {
+        self.events.lock().unwrap().push(format!("mode:{mode}"));
+        *self.noise_mode.lock().unwrap() = mode.to_owned();
+        let screen_on = *self.screen_on.lock().unwrap();
+        if !screen_on {
+            *self.power_profile.lock().unwrap() = Some(
+                match mode {
+                    "whisper" => "power-saver",
+                    "quiet" => "balanced",
+                    _ => "performance",
+                }
+                .into(),
+            );
+        }
+        Ok(())
+    }
+    async fn set_screen(&self, _home: &std::path::Path, state: &str) -> Result<()> {
+        self.events.lock().unwrap().push(format!("screen:{state}"));
+        let mut on = self.screen_on.lock().unwrap();
+        *on = match state {
+            "off" => false,
+            "on" => true,
+            "toggle" => !*on,
+            _ => unreachable!(),
+        };
+        Ok(())
+    }
+    async fn power_profile(&self) -> Option<String> {
+        self.power_profile.lock().unwrap().clone()
+    }
+    async fn screen_on(&self, _home: &std::path::Path) -> bool {
+        *self.screen_on.lock().unwrap()
+    }
+    fn hostname(&self) -> String {
+        self.hostname.clone()
+    }
+    fn read_noise_mode(&self, _home: &std::path::Path) -> String {
+        self.noise_mode.lock().unwrap().clone()
+    }
+    async fn schedule_power(&self, action: system::PowerAction) -> Result<()> {
+        self.power_actions.lock().unwrap().push(action);
+        Ok(())
+    }
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     route: Router,
     mock: Arc<Mock>,
+    system: Arc<MockSystem>,
     key: SigningKey,
 }
 #[test]
@@ -111,17 +218,20 @@ impl Fixture {
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
         let mock = Arc::new(Mock::default());
+        let system = Arc::new(MockSystem::default());
         let app = Service::new(
             home.path().into(),
             "private".into(),
             auth::Pairing::new(Some("pair".into()), None).unwrap(),
             mock.clone(),
+            system.clone(),
         )
         .unwrap();
         let fixture = Self {
             home,
             route: router(app, gateway),
             mock,
+            system,
             key: SigningKey::from_slice(&[7; 32]).unwrap(),
         };
         fixture
@@ -433,6 +543,7 @@ mod pairing {
             "private".into(),
             session,
             f.mock.clone(),
+            f.system.clone(),
         )
         .unwrap();
         f.route = router(app, None);
@@ -473,6 +584,7 @@ mod pairing {
             "private".into(),
             auth::Pairing::new(None, None).unwrap(),
             f.mock.clone(),
+            f.system.clone(),
         )
         .unwrap();
         f.route = router(app.clone(), None);
@@ -661,6 +773,7 @@ mod pairing {
             "private".into(),
             auth::Pairing::new(None, None).unwrap(),
             f.mock.clone(),
+            f.system.clone(),
         )
         .unwrap();
         f.route = router(repo, None);
@@ -732,6 +845,7 @@ async fn enrollment_is_guarded_immutable_private_and_persistent() {
         "private".into(),
         auth::Pairing::new(Some("pair".into()), None).unwrap(),
         f.mock.clone(),
+        f.system.clone(),
     )
     .unwrap();
     let f = Fixture {
@@ -756,6 +870,7 @@ async fn enrollment_is_guarded_immutable_private_and_persistent() {
         "private".into(),
         auth::Pairing::new(None, None).unwrap(),
         f.mock.clone(),
+        f.system.clone(),
     )
     .unwrap();
     let f = Fixture {
@@ -1077,4 +1192,219 @@ async fn lists_mrs_and_never_labels_changed_diff_with_old_sha() {
         }
     }
     f.mock.done();
+}
+
+mod system_api {
+    use super::*;
+
+    const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[tokio::test]
+    async fn stats_requires_bearer_and_returns_typed_host_telemetry() {
+        let f = Fixture::new().await;
+        let unauth = Request::get("/v1/system/stats").body(Body::empty()).unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let browser = Request::get("/v1/system/stats")
+            .header("Authorization", AUTH)
+            .header("Origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(browser).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let stats = f.call("/v1/system/stats", Value::Null, 200).await;
+        assert_eq!(stats["hostname"], "owl");
+        assert_eq!(stats["uptimeSecs"], 4200);
+        assert_eq!(stats["cpuPct"], 12.5);
+        assert_eq!(stats["gpuUtilPct"], 15);
+        assert_eq!(stats["ramUsedMib"], 12000);
+        assert_eq!(stats["ramTotalMib"], 32000);
+        assert_eq!(stats["ramPct"], 38);
+        assert_eq!(stats["zramUsedMib"], 1024);
+        assert_eq!(stats["powerProfile"], "performance");
+        assert_eq!(stats["screenOn"], true);
+        assert_eq!(stats["noiseMode"], "whisper");
+        assert_eq!(stats["activeAgents"], 2);
+        assert_eq!(stats["fans"].as_array().unwrap().len(), 2);
+        assert_eq!(stats["fans"][0]["channel"], 1);
+        assert_eq!(stats["fans"][0]["role"], "aio");
+        assert_eq!(stats["fans"][0]["pwmPct"], 40);
+        assert_eq!(stats["fans"][1]["role"], "pump");
+    }
+
+    #[tokio::test]
+    async fn screen_and_noise_mode_validate_strictly_and_sequence_operations() {
+        let f = Fixture::new().await;
+        for (path, body, err) in [
+            ("/v1/system/screen", json!({"state":"sleep"}), "invalid_state"),
+            (
+                "/v1/system/screen",
+                json!({"state":"off","noiseMode":"turbo"}),
+                "invalid_mode",
+            ),
+            (
+                "/v1/system/screen",
+                json!({"state":"off","extra":1}),
+                "invalid_request",
+            ),
+            (
+                "/v1/system/noise-mode",
+                json!({"mode":"silent"}),
+                "invalid_mode",
+            ),
+            (
+                "/v1/system/noise-mode",
+                json!({"mode":"quiet","extra":true}),
+                "invalid_request",
+            ),
+        ] {
+            assert_eq!(f.call(path, body, 400).await["error"], err);
+        }
+        assert!(f.system.events.lock().unwrap().is_empty());
+
+        let off = f
+            .call(
+                "/v1/system/screen",
+                json!({"state":"off","noiseMode":"quiet"}),
+                200,
+            )
+            .await;
+        assert_eq!(
+            off,
+            json!({"ok":true,"requested":"off","screenOn":false,"noiseMode":"quiet"})
+        );
+        assert_eq!(
+            *f.system.events.lock().unwrap(),
+            vec!["mode:quiet", "screen:off"]
+        );
+
+        let mode = f
+            .call("/v1/system/noise-mode", json!({"mode":"whisper"}), 200)
+            .await;
+        assert_eq!(
+            mode,
+            json!({"ok":true,"noiseMode":"whisper","powerProfile":"power-saver"})
+        );
+
+        let toggled = f
+            .call("/v1/system/screen", json!({"state":"toggle"}), 200)
+            .await;
+        assert_eq!(
+            toggled,
+            json!({"ok":true,"requested":"toggle","screenOn":true,"noiseMode":"whisper"})
+        );
+
+        let on = f
+            .call("/v1/system/screen", json!({"state":"on"}), 200)
+            .await;
+        assert_eq!(on["screenOn"], true);
+    }
+
+    #[tokio::test]
+    async fn shutdown_enforces_strict_p256_binding_and_never_loosens_gitlab() {
+        let f = Fixture::new().await;
+        let url = "/v1/system/shutdown";
+
+        // Missing bearer -> 401
+        let unauth = Request::post(url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({"action":"poweroff"}).to_string()))
+            .unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Missing signature fields -> 400
+        assert_eq!(
+            f.call(url, json!({"action":"poweroff"}), 400).await["error"],
+            "invalid_request"
+        );
+
+        // Invalid action -> 400
+        let mut bad_action = f.signed("system_poweroff", "owl", ZERO_SHA).await;
+        bad_action["action"] = json!("hibernate");
+        assert_eq!(f.call(url, bad_action, 400).await["error"], "invalid_action");
+
+        // Unknown / forged nonce -> 409
+        assert_eq!(
+            f.call(
+                url,
+                json!({
+                    "action": "poweroff",
+                    "deviceId": "phone",
+                    "nonce": "deadbeef",
+                    "expectedHeadSha": ZERO_SHA,
+                    "signatureDerB64": "AA=="
+                }),
+                409
+            )
+            .await["error"],
+            "challenge_not_found_or_replayed"
+        );
+
+        // Invalid signature on real challenge -> 401
+        let mut bad_sig = f.signed("system_poweroff", "owl", ZERO_SHA).await;
+        bad_sig["action"] = json!("poweroff");
+        bad_sig["signatureDerB64"] = json!("AA==");
+        assert_eq!(f.call(url, bad_sig, 401).await["error"], "invalid_signature");
+
+        // Cross-action / wrong-host binding mismatch -> 403
+        let mut wrong_action = f.signed("system_reboot", "owl", ZERO_SHA).await;
+        wrong_action["action"] = json!("poweroff");
+        assert_eq!(
+            f.call(url, wrong_action, 403).await["error"],
+            "challenge_binding_mismatch"
+        );
+
+        let mut wrong_host = f.signed("system_poweroff", "other-host", ZERO_SHA).await;
+        wrong_host["action"] = json!("poweroff");
+        assert_eq!(
+            f.call(url, wrong_host, 403).await["error"],
+            "challenge_binding_mismatch"
+        );
+
+        let mut gitlab_sig = f.signed("gitlab:merge_mr", "owl", ZERO_SHA).await;
+        gitlab_sig["action"] = json!("poweroff");
+        assert_eq!(
+            f.call(url, gitlab_sig, 403).await["error"],
+            "challenge_binding_mismatch"
+        );
+
+        // System challenge MUST NOT work on GitLab endpoints
+        f.call(MR, f.signed("system_poweroff", "demo!42", SHA).await, 403)
+            .await;
+
+        // Nothing executed so far
+        assert!(f.system.power_actions.lock().unwrap().is_empty());
+
+        // Valid signed poweroff succeeds and rejects replay
+        let mut ok_off = f.signed("system_poweroff", "owl", ZERO_SHA).await;
+        ok_off["action"] = json!("poweroff");
+        assert_eq!(
+            f.call(url, ok_off.clone(), 200).await,
+            json!({"ok":true,"action":"poweroff","delaySecs":2})
+        );
+        assert_eq!(
+            f.call(url, ok_off, 409).await["error"],
+            "challenge_not_found_or_replayed"
+        );
+
+        // Valid signed reboot succeeds
+        let mut ok_reboot = f.signed("system_reboot", "owl", ZERO_SHA).await;
+        ok_reboot["action"] = json!("reboot");
+        assert_eq!(
+            f.call(url, ok_reboot, 200).await,
+            json!({"ok":true,"action":"reboot","delaySecs":2})
+        );
+        assert_eq!(
+            *f.system.power_actions.lock().unwrap(),
+            vec![system::PowerAction::Poweroff, system::PowerAction::Reboot]
+        );
+    }
 }

@@ -235,7 +235,12 @@ impl Devices {
         }
         if !matches!(
             b.action.as_str(),
-            "gitlab:merge_mr" | "gitlab:create_tag" | "gitlab:play_job" | "gitlab:push_mr"
+            "gitlab:merge_mr"
+                | "gitlab:create_tag"
+                | "gitlab:play_job"
+                | "gitlab:push_mr"
+                | "system_poweroff"
+                | "system_reboot"
         ) {
             return Err(Error(400, "invalid_action"));
         }

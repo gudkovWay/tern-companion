@@ -18,13 +18,14 @@ mod control;
 mod gitlab;
 mod projects;
 mod rewrite;
+mod system;
 #[cfg(test)]
 mod tests;
 
 const STT: &str = "http://127.0.0.1:7391";
 type Result<T, E = Error> = std::result::Result<T, E>;
 type Reply = Result<Json<Value>>;
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 struct Error(u16, &'static str);
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -42,8 +43,10 @@ struct Service {
     pairing: std::sync::Mutex<auth::Pairing>,
     devices: auth::Devices,
     gitlab: Arc<dyn gitlab::GitLabExecutor>,
+    system: Arc<dyn system::SystemExecutor>,
     http: reqwest::Client,
     mutations: tokio::sync::Mutex<()>,
+    system_mutations: tokio::sync::Mutex<()>,
     inventory: projects::Inventory,
 }
 type App = Arc<Service>;
@@ -54,6 +57,7 @@ impl Service {
         token: String,
         pairing: auth::Pairing,
         gitlab: Arc<dyn gitlab::GitLabExecutor>,
+        system: Arc<dyn system::SystemExecutor>,
     ) -> Result<App> {
         let devices = auth::Devices::open(home.join(".local/share/tern-companion/devices.json"))?;
         let http = reqwest::Client::builder()
@@ -68,8 +72,10 @@ impl Service {
             pairing: std::sync::Mutex::new(pairing),
             devices,
             gitlab,
+            system,
             http,
             mutations: tokio::sync::Mutex::new(()),
+            system_mutations: tokio::sync::Mutex::new(()),
             inventory: projects::Inventory::default(),
         }))
     }
@@ -216,6 +222,19 @@ fn router(app: App, gateway: Option<Arc<rewrite::Gateway>>) -> Router {
         .route("/v1/gitlab/tags", post(gitlab::tag))
         .route("/v1/gitlab/pipelines/{repo}/{id}", get(gitlab::pipeline))
         .route("/v1/gitlab/jobs/{repo}/{id}/play", post(gitlab::play))
+        .route("/v1/system/stats", get(system::stats))
+        .route(
+            "/v1/system/screen",
+            post(system::screen).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/system/noise-mode",
+            post(system::noise_mode).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/system/shutdown",
+            post(system::shutdown).layer(DefaultBodyLimit::max(4096)),
+        )
         .layer(middleware::from_fn_with_state(app.clone(), access))
         .with_state(app)
 }
@@ -242,7 +261,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     };
     let pairing = auth::Pairing::new(pairing, code.as_deref()).map_err(|e| e.1)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7390").await?;
-    let app = Service::new(home, token, pairing, Arc::new(gitlab::Glab)).map_err(|e| e.1)?;
+    let app = Service::new(
+        home,
+        token,
+        pairing,
+        Arc::new(gitlab::Glab),
+        Arc::new(system::HostSystem::new()),
+    )
+    .map_err(|e| e.1)?;
     if code.is_some() {
         auth::schedule_expiry(app.clone());
     }
