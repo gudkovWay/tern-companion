@@ -26,15 +26,37 @@ RATE = 16000
 LIMIT = 8 * 1024 * 1024
 
 
+def hub_dirs():
+    candidates = []
+    hf_hub_cache = os.environ.get('HF_HUB_CACHE')
+    if hf_hub_cache:
+        candidates.append(Path(hf_hub_cache))
+    hf_home = os.environ.get('HF_HOME')
+    if hf_home:
+        candidates.append(Path(hf_home) / 'hub')
+    xdg_cache = os.environ.get('XDG_CACHE_HOME')
+    if xdg_cache:
+        candidates.append(Path(xdg_cache) / 'huggingface/hub')
+    candidates.append(Path.home() / '.cache/huggingface/hub')
+    seen = set()
+    unique = []
+    for hub in candidates:
+        if hub not in seen:
+            seen.add(hub)
+            unique.append(hub)
+    return unique
+
+
 def snapshot(repo):
-    root = Path(os.environ.get('HF_HOME', Path.home() / '.cache/huggingface')) / 'hub'
-    for hub in (root, Path.home() / '.cache/huggingface/hub'):
+    for hub in hub_dirs():
         cache = hub / ('models--istupakov--' + repo)
         ref = cache / 'refs/main'
         if ref.is_file():
-            path = cache / 'snapshots' / ref.read_text().strip()
-            if path.is_dir():
-                return path
+            rev = ref.read_text().strip()
+            if rev:
+                path = cache / 'snapshots' / rev
+                if path.is_dir():
+                    return path
     raise FileNotFoundError(f'Missing local HF snapshot for {repo}')
 
 
@@ -75,15 +97,25 @@ class Engine:
         self.options.intra_op_num_threads = 4
         self.options.inter_op_num_threads = 1
 
-    def load(self):
-        if self.model is None:
-            self.model = onnx_asr.load_model(MODEL, snapshot('gigaam-v4-onnx'),
-                                            quantization='int8', sess_options=self.options,
-                                            providers=['CPUExecutionProvider'])
+    @staticmethod
+    def resolve_snapshots():
+        return snapshot('gigaam-v4-onnx'), snapshot('silero-vad-onnx')
 
-        if self.vad is None:
-            self.vad = onnx_asr.load_vad('silero-vad', snapshot('silero-vad-onnx'),
-                                        sess_options=self.options, providers=['CPUExecutionProvider'])
+    def load(self):
+        if self.model is not None and self.vad is not None:
+            return
+        model_dir, vad_dir = self.resolve_snapshots()
+        model = self.model
+        if model is None:
+            model = onnx_asr.load_model(MODEL, model_dir,
+                                        quantization='int8', sess_options=self.options,
+                                        providers=['CPUExecutionProvider'])
+        vad = self.vad
+        if vad is None:
+            vad = onnx_asr.load_vad('silero-vad', vad_dir,
+                                    sess_options=self.options, providers=['CPUExecutionProvider'])
+        self.model = model
+        self.vad = vad
 
     def recognize(self, samples):
         self.load()
@@ -113,7 +145,11 @@ class Engine:
         self.timer = asyncio.get_running_loop().call_later(self.ttl, self.unload)
 
     async def health(self, request):
-        return web.json_response({'ok': True, 'model': MODEL, 'loaded': self.model is not None})
+        return web.json_response({
+            'ok': True,
+            'model': MODEL,
+            'loaded': self.model is not None and self.vad is not None,
+        })
 
     async def transcribe(self, request):
         if 'Content-Encoding' in request.headers:
@@ -153,8 +189,13 @@ class Engine:
                 self.finished(None)
 
     def finished(self, task):
-        if task is not None and not task.cancelled() and task.exception() is not None:
-            logging.error('Offline inference failed: %s', type(task.exception()).__name__)
+        if task is not None and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                if isinstance(exc, FileNotFoundError):
+                    logging.error('Offline inference failed: %s: %s', type(exc).__name__, exc)
+                else:
+                    logging.error('Offline inference failed: %s', type(exc).__name__)
         self.busy = False
         self.arm()
 
@@ -172,6 +213,7 @@ async def local_only(request, handler):
 
 async def application(args):
     engine = Engine(args.idle_ttl)
+    engine.resolve_snapshots()
     if args.preload:
         await asyncio.to_thread(engine.load)
         engine.arm()
