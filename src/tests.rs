@@ -524,6 +524,67 @@ mod rewrite_api {
             .await;
         assert_eq!(edit["text"], "GigaAM");
     }
+
+    #[tokio::test]
+    async fn enhance_uses_omp_cli_and_enforces_path_preservation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("omp-stub");
+        fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *DROP_PATH*) printf 'Разбери файл без пути.\\n' ;;\n\
+               *) printf '```\\nРазбери MD-файл /home/q/42-appeal.md по апелляциям. Пока ничего не реализуй.\\n```\\n' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        let app = Service::new(
+            home.path().into(),
+            "private".into(),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+        let enhancer = Arc::new(rewrite::Enhancer::new(stub, "@smol".into()));
+        let f = Fixture {
+            home,
+            route: router_with_enhancer(app, None, Some(enhancer)),
+            mock: Arc::new(Mock::default()),
+            system: Arc::new(MockSystem::default()),
+            key: SigningKey::from_slice(&[7; 32]).unwrap(),
+        };
+
+        let ok = f
+            .request(
+                PATH,
+                json!({"mode":"enhance","text":"/home/q/42-appeal.md разбери ндшник"}),
+                200,
+            )
+            .await;
+        assert_eq!(
+            ok["text"],
+            "Разбери MD-файл /home/q/42-appeal.md по апелляциям. Пока ничего не реализуй."
+        );
+        assert_eq!(ok["changed"], true);
+
+        let dropped = f
+            .call(
+                PATH,
+                json!({"mode":"enhance","text":"/home/q/42-appeal.md DROP_PATH"}),
+                502,
+            )
+            .await;
+        assert_eq!(dropped["error"], "rewrite_invalid_response");
+    }
 }
 mod pairing {
     use super::*;

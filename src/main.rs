@@ -194,7 +194,16 @@ fn stt_result(status: StatusCode, mut body: Value) -> Result<Value> {
     Ok(body)
 }
 
+#[cfg(test)]
 fn router(app: App, gateway: Option<Arc<rewrite::Gateway>>) -> Router {
+    router_with_enhancer(app, gateway, None)
+}
+
+fn router_with_enhancer(
+    app: App,
+    gateway: Option<Arc<rewrite::Gateway>>,
+    enhancer: Option<Arc<rewrite::Enhancer>>,
+) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/projects", get(projects::list))
@@ -206,7 +215,7 @@ fn router(app: App, gateway: Option<Arc<rewrite::Gateway>>) -> Router {
         .route(
             "/v1/rewrite",
             post(rewrite::handle)
-                .with_state((app.http.clone(), gateway))
+                .with_state((app.http.clone(), gateway, enhancer))
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/auth/register-device", post(auth::register))
@@ -273,7 +282,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         auth::schedule_expiry(app.clone());
     }
     let gateway = rewrite::Gateway::from_env()?.map(Arc::new);
-    let http = axum::serve(listener, router(app.clone(), gateway));
+    let enhancer = rewrite::Enhancer::detect(&app.home).map(Arc::new);
+    let http = axum::serve(listener, router_with_enhancer(app.clone(), gateway, enhancer));
     if control {
         let socket = control::bind(&app).await?;
         tokio::select! {
