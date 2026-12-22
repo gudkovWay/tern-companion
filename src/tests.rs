@@ -585,6 +585,170 @@ mod rewrite_api {
             .await;
         assert_eq!(dropped["error"], "rewrite_invalid_response");
     }
+
+    #[tokio::test]
+    async fn enhancer_isolates_system_prompt_guards_negations_and_exposes_voice_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("args.txt");
+        let stub = dir.path().join("omp-stub");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" > '{}'\n\
+                 case \"$*\" in\n\
+                   *DROP_NEG*) printf 'Запушь изменения в dev.\\n' ;;\n\
+                   *EXEC_REPLY*) printf 'Конечно, я всё уже исправил.\\n' ;;\n\
+                   *DROP_IMG*) printf 'Посмотри дизайн.\\n' ;;\n\
+                   *) printf 'Пофикси p2p-frontend и запусти рой агентов. Пока не пушь.\\n' ;;\n\
+                 esac\n",
+                captured.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        let app = Service::new(
+            home.path().into(),
+            "private".into(),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+        let enhancer = Arc::new(rewrite::Enhancer::new(stub, "@smol".into()));
+        let f = Fixture {
+            home,
+            route: router_with_enhancer(app, None, Some(enhancer)),
+            mock: Arc::new(Mock::default()),
+            system: Arc::new(MockSystem::default()),
+            key: SigningKey::from_slice(&[7; 32]).unwrap(),
+        };
+
+        // 1. Profile auto-creates with default glossary and catalog.
+        let prof = f
+            .route
+            .clone()
+            .oneshot(
+                Request::get("/v1/voice/profile")
+                    .header("Authorization", AUTH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prof.status(), 200);
+        let prof_json: Value =
+            serde_json::from_slice(&to_bytes(prof.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(prof_json["ok"], true);
+        assert!(!prof_json["profile"]["glossary"].as_array().unwrap().is_empty());
+
+        // 2. Deterministic dry-run fixes p2nd + роль-агентов and resolves repo from context.
+        let det = f
+            .call(
+                "/v1/voice/test",
+                json!({
+                    "text": "разбери p2nd и запусти роль-агентов, пока не пушь",
+                    "context": {"repo": "p2p-frontend", "harness": "agy"},
+                    "skipLlm": true
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(det["resolvedRepo"], "p2p-frontend");
+        assert!(det["enhanced"].as_str().unwrap().contains("p2p-frontend"));
+        assert!(det["enhanced"].as_str().unwrap().contains("рой агентов"));
+        assert!(det["systemPromptChars"].as_u64().unwrap() > 400);
+
+        // 3. Live enhance passes isolation flags to omp and logs history.
+        let ok = f
+            .request(
+                PATH,
+                json!({
+                    "mode": "enhance",
+                    "text": "пофикси p2nd и роль-агентов, пока не пушь",
+                    "context": {"repo": "p2p-frontend", "harness": "agy"}
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(ok["changed"], true);
+        let args = fs::read_to_string(&captured).unwrap();
+        for flag in [
+            "--system-prompt",
+            "--no-context-files",
+            "--no-lsp",
+            "--no-title",
+            "--thinking",
+        ] {
+            assert!(args.contains(flag), "missing flag {flag} in {args}");
+        }
+
+        // 4. Guardrails block dropped negation, execution replies, and dropped [Image #N].
+        assert_eq!(
+            f.call(
+                PATH,
+                json!({"mode":"enhance","text":"DROP_NEG пока не пушь"}),
+                502
+            )
+            .await["error"],
+            "rewrite_invalid_response"
+        );
+        assert_eq!(
+            f.call(PATH, json!({"mode":"enhance","text":"EXEC_REPLY"}), 502)
+                .await["error"],
+            "rewrite_invalid_response"
+        );
+        assert_eq!(
+            f.call(
+                PATH,
+                json!({"mode":"enhance","text":"DROP_IMG [Image #1] посмотри"}),
+                502
+            )
+            .await["error"],
+            "rewrite_invalid_response"
+        );
+
+        // 5. History recorded the successful enhance run & glossary upsert works.
+        let hist = f
+            .route
+            .clone()
+            .oneshot(
+                Request::get("/v1/voice/history?limit=10")
+                    .header("Authorization", AUTH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let hist_json: Value =
+            serde_json::from_slice(&to_bytes(hist.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(hist_json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(hist_json["entries"][0]["resolvedRepo"], "p2p-frontend");
+
+        let upserted = f
+            .call(
+                "/v1/voice/glossary",
+                json!({
+                    "op": "upsert",
+                    "entry": {
+                        "canonical": "Worktrunk",
+                        "aliases": ["ворктрунк"],
+                        "repos": [],
+                        "deterministic": true
+                    }
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(upserted["ok"], true);
+    }
 }
 mod pairing {
     use super::*;

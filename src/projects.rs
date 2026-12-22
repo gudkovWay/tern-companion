@@ -90,6 +90,11 @@ fn registry(home: &Path) -> Result<Vec<Repo>> {
     Ok(result)
 }
 
+/// Best-effort repository catalog for prompt enhancement context.
+pub fn list_repos(home: &Path) -> Vec<Repo> {
+    registry(home).unwrap_or_default()
+}
+
 impl Repo {
     pub fn gitlab(home: &Path, id: &str) -> Result<Self> {
         let repo = registry(home)?

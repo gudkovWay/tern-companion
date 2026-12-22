@@ -21,6 +21,7 @@ mod rewrite;
 mod system;
 #[cfg(test)]
 mod tests;
+mod voice_profile;
 
 const STT: &str = "http://127.0.0.1:7391";
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -178,7 +179,26 @@ async fn stt(
         return Err(Error(429, "stt_busy"));
     }
     let body = r.json::<Value>().await.map_err(upstream)?;
-    Ok((status, Json(stt_result(status, body)?)).into_response())
+    let normalized = stt_result(status, body)?;
+    if status.is_success() && normalized["noSpeech"] != true {
+        if let Some(text) = normalized["text"].as_str() {
+            let latency_ms = normalized["inferenceMs"].as_u64().unwrap_or(0);
+            let entry = voice_profile::make_history_entry(
+                "stt",
+                None,
+                text,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                latency_ms,
+                false,
+            );
+            voice_profile::append_history(&app.home, entry);
+        }
+    }
+    Ok((status, Json(normalized)).into_response())
 }
 
 fn stt_result(status: StatusCode, mut body: Value) -> Result<Value> {
@@ -215,8 +235,29 @@ fn router_with_enhancer(
         .route(
             "/v1/rewrite",
             post(rewrite::handle)
-                .with_state((app.http.clone(), gateway, enhancer))
+                .with_state((app.clone(), gateway.clone(), enhancer.clone()))
                 .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/v1/voice/profile",
+            get(voice_profile::get_profile)
+                .put(voice_profile::put_profile)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/v1/voice/glossary",
+            post(voice_profile::mutate_glossary).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route("/v1/voice/history", get(voice_profile::get_history))
+        .route(
+            "/v1/voice/feedback",
+            post(voice_profile::post_feedback).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/v1/voice/test",
+            post(voice_profile::test_enhance)
+                .with_state((app.clone(), gateway, enhancer))
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/v1/auth/register-device", post(auth::register))
         .route(
