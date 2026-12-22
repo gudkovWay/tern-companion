@@ -205,6 +205,45 @@ fn stt_silence_is_explicit_and_never_inserts_noise_into_the_draft() {
     );
 }
 
+#[test]
+fn stt_postfix_rewrites_observed_glossary_terms_and_preserves_raw_text() {
+    let home = tempfile::TempDir::new().unwrap();
+    let profile = voice_profile::default_profile();
+    let raw = "про ВТ клин Ап, про ванпасворд, в Апел Дижн нет 1СМТ, пересобрать АПК";
+    let (fixed, matched) = voice_profile::fix_with_profile(raw, &profile, None);
+    for expected in ["wt cleanup", "1Password", "appeal-decision", "AGENTS.md", "APK"] {
+        assert!(
+            fixed.contains(expected),
+            "expected '{expected}' in '{fixed}' (matched={matched:?})"
+        );
+    }
+
+    let mut payload = stt_result(
+        StatusCode::OK,
+        json!({"text":"проверь p2nd и ВТ клин Ап","inferenceMs":123}),
+    )
+    .unwrap();
+    let entry = apply_stt_postfix(home.path(), &mut payload).unwrap();
+    assert_eq!(payload["text"], "проверь p2p-frontend и wt cleanup");
+    assert_eq!(payload["rawText"], "проверь p2nd и ВТ клин Ап");
+    assert_eq!(payload["noSpeech"], false);
+    assert_eq!(payload["inferenceMs"], 123);
+    assert!(entry.changed);
+    assert_eq!(entry.raw, "проверь p2nd и ВТ клин Ап");
+    assert_eq!(
+        entry.deterministic_fix.as_deref(),
+        Some("проверь p2p-frontend и wt cleanup")
+    );
+    assert!(!entry.matched_rules.is_empty());
+
+    let mut unchanged = stt_result(StatusCode::OK, json!({"text":"чистый текст"})).unwrap();
+    let entry2 = apply_stt_postfix(home.path(), &mut unchanged).unwrap();
+    assert_eq!(unchanged["text"], "чистый текст");
+    assert!(unchanged.get("rawText").is_none());
+    assert!(unchanged.get("matchedRules").is_none());
+    assert!(!entry2.changed);
+}
+
 fn registration(key: &SigningKey) -> Value {
     json!({"deviceId":"phone","publicKeySpkiB64":STANDARD.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes())})
 }

@@ -179,26 +179,41 @@ async fn stt(
         return Err(Error(429, "stt_busy"));
     }
     let body = r.json::<Value>().await.map_err(upstream)?;
-    let normalized = stt_result(status, body)?;
+    let mut normalized = stt_result(status, body)?;
     if status.is_success() && normalized["noSpeech"] != true {
-        if let Some(text) = normalized["text"].as_str() {
-            let latency_ms = normalized["inferenceMs"].as_u64().unwrap_or(0);
-            let entry = voice_profile::make_history_entry(
-                "stt",
-                None,
-                text,
-                None,
-                None,
-                None,
-                None,
-                Vec::new(),
-                latency_ms,
-                false,
-            );
+        if let Some(entry) = apply_stt_postfix(&app.home, &mut normalized) {
             voice_profile::append_history(&app.home, entry);
         }
     }
     Ok((status, Json(normalized)).into_response())
+}
+
+fn apply_stt_postfix(
+    home: &std::path::Path,
+    normalized: &mut Value,
+) -> Option<voice_profile::HistoryEntry> {
+    let raw_text = normalized["text"].as_str()?.to_owned();
+    let profile = voice_profile::load_or_init_profile(home);
+    let (fixed_text, matched_rules) = voice_profile::fix_with_profile(&raw_text, &profile, None);
+    let changed = fixed_text != raw_text;
+    let latency_ms = normalized["inferenceMs"].as_u64().unwrap_or(0);
+    if changed {
+        normalized["text"] = json!(fixed_text);
+        normalized["rawText"] = json!(raw_text);
+        normalized["matchedRules"] = json!(matched_rules);
+    }
+    Some(voice_profile::make_history_entry(
+        "stt",
+        None,
+        &raw_text,
+        changed.then_some(fixed_text.as_str()),
+        None,
+        None,
+        None,
+        matched_rules,
+        latency_ms,
+        changed,
+    ))
 }
 
 fn stt_result(status: StatusCode, mut body: Value) -> Result<Value> {
