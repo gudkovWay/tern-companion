@@ -6,6 +6,7 @@ import gc
 import io
 import logging
 import os
+import re
 import struct
 import time
 import wave
@@ -88,6 +89,36 @@ def decode(body, content_type, fmt):
     return np.frombuffer(pcm, dtype='<i2').astype(np.float32) / np.float32(32768)
 
 
+_PHANTOM_FILLERS = {'oh', 'uh', 'um', 'о', 'а', 'э', 'эм', 'ээ'}
+_SPLIT_TAIL_WORDS = {
+    'в', 'во', 'на', 'с', 'со', 'к', 'ко', 'по', 'и', 'что', 'для', 'от',
+    'до', 'из', 'при', 'как', 'но', 'а', 'о', 'об', 'у', 'за', 'над', 'под',
+    'без', 'про', 'или',
+}
+
+
+def stitch_segments(parts):
+    """Join >=18 s VAD chunks cleanly without phantom fillers or broken prepositions."""
+    cleaned = []
+    for raw in parts:
+        text = raw.strip()
+        if not text:
+            continue
+        bare = re.sub(r'[.,!?;:…]+$', '', text).strip().lower()
+        if bare in _PHANTOM_FILLERS and len(parts) > 1:
+            continue
+        if cleaned:
+            prev = cleaned[-1]
+            m = re.search(r'(?:^|\s)([A-Za-zА-Яа-яЁё]+)\.$', prev)
+            if m and m.group(1).lower() in _SPLIT_TAIL_WORDS:
+                first = text.split(None, 1)[0]
+                if len(first) > 1 and first[0].isupper() and first[1:].islower():
+                    text = text[0].lower() + text[1:]
+                cleaned[-1] = prev[:-1]
+        cleaned.append(text)
+    return ' '.join(cleaned)
+
+
 class Engine:
     def __init__(self, ttl):
         self.ttl = ttl
@@ -128,7 +159,7 @@ class Engine:
             text = ''
         elif len(samples) >= RATE * 18:
             parts = self.model.with_vad(self.vad, **options).recognize(samples, batch_size=1)
-            text = ' '.join(part.text.strip() for part in parts if part.text.strip())
+            text = stitch_segments([part.text for part in parts])
         elif next(self.vad.segment(samples, **options), None) is not None:
             text = self.model.recognize(samples).strip()
         else:

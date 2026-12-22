@@ -129,6 +129,22 @@ class GigaamServerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_stitch_segments_removes_phantom_fillers_and_joins_split_preposition(self):
+        parts = [
+            'Привет, там в.',
+            'Oh.',
+            'Предпоследнем сообщении был план.',
+        ]
+        self.assertEqual(
+            gigaam_server.stitch_segments(parts),
+            'Привет, там в предпоследнем сообщении был план.',
+        )
+        self.assertEqual(gigaam_server.stitch_segments(['Oh.']), 'Oh.')
+        self.assertEqual(
+            gigaam_server.stitch_segments(['Открой файл.', 'Проверь тесты.']),
+            'Открой файл. Проверь тесты.',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
