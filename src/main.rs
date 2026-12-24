@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 mod auth;
 mod control;
 mod gitlab;
+mod handoff;
 mod projects;
 mod rewrite;
 mod ring;
@@ -52,6 +53,7 @@ struct Service {
     system_mutations: tokio::sync::Mutex<()>,
     inventory: projects::Inventory,
     ring: ring::Ring,
+    handoff: handoff::HandoffStore,
 }
 type App = Arc<Service>;
 
@@ -94,6 +96,7 @@ impl Service {
             system_mutations: tokio::sync::Mutex::new(()),
             inventory: projects::Inventory::default(),
             ring: ring::Ring::default(),
+            handoff: handoff::HandoffStore::default(),
         }))
     }
 }
@@ -174,6 +177,7 @@ async fn health(
         "stt": stt,
         "enhancerRoute": enhancer_route,
         "ringAvailable": true,
+        "handoffAvailable": true,
     }))
 }
 
@@ -341,6 +345,23 @@ fn router_with_enhancer(
             post(ring::query).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/v1/ring/purge", post(ring::purge))
+        .route(
+            "/v1/handoff",
+            post(handoff::create).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/v1/handoff/pending", get(handoff::pending))
+        .route("/v1/handoff/{id}/ack", post(handoff::ack))
+        .route(
+            "/v1/agent/glance",
+            get(handoff::get_glance)
+                .post(handoff::update_glance)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/v1/agent/glance/takeover",
+            post(handoff::takeover).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route("/v1/agent/glance/ack-takeover", post(handoff::ack_takeover))
         .route("/v1/auth/register-device", post(auth::register))
         .route(
             "/v1/auth/pair-claim",

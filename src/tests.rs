@@ -887,6 +887,7 @@ mod rewrite_api {
         assert_eq!(health_json["ok"], true);
         assert_eq!(health_json["enhancerRoute"], "gateway");
         assert_eq!(health_json["ringAvailable"], true);
+        assert_eq!(health_json["handoffAvailable"], true);
 
         // Enhance prefers live gateway and injects branch/recentSummary/mode/vanishedContext/files/skills/styleHint
         let via_gw = f
@@ -2200,5 +2201,231 @@ mod ring_api {
         assert_eq!(purged, json!({"ok": true, "purged": 4}));
         let after = f.call("/v1/ring/recent?limit=20", Value::Null, 200).await;
         assert!(after["entries"].as_array().unwrap().is_empty());
+    }
+}
+
+mod handoff_api {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn handoff_queue_enforces_30m_ttl_and_64_item_bound() {
+        let store = handoff::HandoffStore::default();
+        let t0 = Instant::now();
+
+        let id0 = store
+            .enqueue_at(
+                handoff::CreateHandoffRequest {
+                    target: handoff::Target::Desktop,
+                    kind: handoff::Kind::Note,
+                    title: "old".into(),
+                    text: "expires".into(),
+                    url: None,
+                    prompt: None,
+                    repo: None,
+                    source_device: Some("poco".into()),
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(store.pending_at(handoff::Target::Desktop, t0).len(), 1);
+        assert!(
+            store
+                .pending_at(handoff::Target::Desktop, t0 + Duration::from_secs(30 * 60))
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .ack_at(&id0, t0 + Duration::from_secs(30 * 60))
+                .unwrap_err(),
+            Error(404, "not_found")
+        );
+
+        let t1 = t0 + Duration::from_secs(31 * 60);
+        for i in 0..70 {
+            store
+                .enqueue_at(
+                    handoff::CreateHandoffRequest {
+                        target: handoff::Target::Phone,
+                        kind: handoff::Kind::Recall,
+                        title: format!("item-{i}"),
+                        text: "body".into(),
+                        url: None,
+                        prompt: None,
+                        repo: None,
+                        source_device: None,
+                    },
+                    t1 + Duration::from_secs(i),
+                )
+                .unwrap();
+        }
+        let pending = store.pending_at(handoff::Target::Phone, t1 + Duration::from_secs(80));
+        assert_eq!(pending.len(), handoff::MAX_ITEMS);
+        assert_eq!(pending[0].title, "item-6");
+        assert_eq!(pending.last().unwrap().title, "item-69");
+    }
+
+    #[tokio::test]
+    async fn handoff_push_pending_ack_and_ghost_copilot_glance_takeover_flow() {
+        let f = Fixture::new().await;
+
+        // Auth guard on handoff and glance
+        for uri in ["/v1/handoff/pending?target=desktop", "/v1/agent/glance"] {
+            let unauth = Request::get(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                f.route.clone().oneshot(unauth).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        // Create handoff items for desktop and phone
+        let d_item = f
+            .call(
+                "/v1/handoff",
+                json!({
+                    "target": "desktop",
+                    "kind": "open_and_analyze",
+                    "title": "Check PR diff",
+                    "text": "Review auth middleware",
+                    "url": "https://git.example/group/sub/project/-/merge_requests/42",
+                    "prompt": "Разбери diff и проверь инварианты",
+                    "repo": "demo",
+                    "sourceDevice": "poco-f6"
+                }),
+                200,
+            )
+            .await;
+        let d_id = d_item["id"].as_str().unwrap().to_owned();
+
+        let _p_item = f
+            .call(
+                "/v1/handoff",
+                json!({
+                    "target": "phone",
+                    "kind": "url",
+                    "title": "Deploy preview",
+                    "text": "Open on phone",
+                    "url": "https://preview.example/42"
+                }),
+                200,
+            )
+            .await;
+
+        // Rejects dangerous javascript: URL
+        assert_eq!(
+            f.call(
+                "/v1/handoff",
+                json!({
+                    "target": "desktop",
+                    "kind": "url",
+                    "title": "bad",
+                    "text": "",
+                    "url": "javascript:alert(1)"
+                }),
+                400,
+            )
+            .await["error"],
+            "invalid_url"
+        );
+
+        // Pending isolates by target
+        let desk_pending = f
+            .call("/v1/handoff/pending?target=desktop", Value::Null, 200)
+            .await;
+        assert_eq!(desk_pending["items"].as_array().unwrap().len(), 1);
+        assert_eq!(desk_pending["items"][0]["id"], d_id);
+        assert_eq!(desk_pending["items"][0]["kind"], "open_and_analyze");
+        assert_eq!(desk_pending["items"][0]["sourceDevice"], "poco-f6");
+
+        let phone_pending = f
+            .call("/v1/handoff/pending?target=phone", Value::Null, 200)
+            .await;
+        assert_eq!(phone_pending["items"].as_array().unwrap().len(), 1);
+        assert_eq!(phone_pending["items"][0]["title"], "Deploy preview");
+
+        // Ack removes item from pending; unknown id returns 404
+        f.call(&format!("/v1/handoff/{d_id}/ack"), json!({}), 200)
+            .await;
+        let desk_after = f
+            .call("/v1/handoff/pending?target=desktop", Value::Null, 200)
+            .await;
+        assert!(desk_after["items"].as_array().unwrap().is_empty());
+        assert_eq!(
+            f.call("/v1/handoff/deadbeef/ack", json!({}), 404).await["error"],
+            "not_found"
+        );
+
+        // Ghost Co-Pilot Glance: initial state -> desktop update -> phone takeover/nudge -> heartbeat preserves -> ack clears
+        let initial = f.call("/v1/agent/glance", Value::Null, 200).await;
+        assert_eq!(initial["glance"]["active"], false);
+        assert_eq!(initial["glance"]["takeoverRequested"], false);
+
+        let active = f
+            .call(
+                "/v1/agent/glance",
+                json!({
+                    "active": true,
+                    "title": "Fixing auth tests",
+                    "step": "Running cargo test",
+                    "targetPane": "tern:pane-2",
+                    "previewText": "test result: ok",
+                    "control": "agent"
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(active["glance"]["active"], true);
+        assert_eq!(active["glance"]["control"], "agent");
+        assert_eq!(active["glance"]["targetPane"], "tern:pane-2");
+
+        // Phone requests takeover + nudge
+        let taken = f
+            .call(
+                "/v1/agent/glance/takeover",
+                json!({
+                    "control": "human",
+                    "nudge": "Стой, не пушь пока, проверь тесты"
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(taken["glance"]["control"], "human");
+        assert_eq!(taken["glance"]["takeoverRequested"], true);
+        assert_eq!(
+            taken["glance"]["nudge"],
+            "Стой, не пушь пока, проверь тесты"
+        );
+
+        // Concurrent desktop glance heartbeat preserves pending takeoverRequested + nudge
+        let heartbeat = f
+            .call(
+                "/v1/agent/glance",
+                json!({
+                    "active": true,
+                    "title": "Fixing auth tests",
+                    "step": "Waiting for user",
+                    "targetPane": "tern:pane-2",
+                    "control": "human"
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(heartbeat["glance"]["takeoverRequested"], true);
+        assert_eq!(
+            heartbeat["glance"]["nudge"],
+            "Стой, не пушь пока, проверь тесты"
+        );
+
+        // GET /v1/agent/glance reflects pending takeover
+        let polled = f.call("/v1/agent/glance", Value::Null, 200).await;
+        assert_eq!(polled["glance"]["takeoverRequested"], true);
+        assert_eq!(polled["glance"]["nudge"], "Стой, не пушь пока, проверь тесты");
+
+        // Desktop acks takeover -> clears one-shot flag & nudge
+        let acked = f
+            .call("/v1/agent/glance/ack-takeover", json!({}), 200)
+            .await;
+        assert_eq!(acked["glance"]["takeoverRequested"], false);
+        assert!(acked["glance"]["nudge"].is_null());
     }
 }
