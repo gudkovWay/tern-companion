@@ -29,6 +29,43 @@ enum Mode {
     Enhance,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnhanceMode {
+    CodePrompt,
+    RuChat,
+    EnTech,
+    CommandNote,
+}
+
+impl EnhanceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodePrompt => "code_prompt",
+            Self::RuChat => "ru_chat",
+            Self::EnTech => "en_tech",
+            Self::CommandNote => "command_note",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::CodePrompt => {
+                "компактный технический промпт для coding-агента с точными путями, флагами и ограничениями"
+            }
+            Self::RuChat => {
+                "естественное, чистое и лаконичное сообщение на русском без канцелярита и слов-паразитов"
+            }
+            Self::EnTech => {
+                "concise, idiomatic English technical message/prompt preserving all identifiers and constraints"
+            }
+            Self::CommandNote => {
+                "короткая структурированная заметка или команда для быстрого выполнения"
+            }
+        }
+    }
+}
+
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RewriteContext {
@@ -38,6 +75,11 @@ pub struct RewriteContext {
     pub harness: Option<String>,
     pub pane_title: Option<String>,
     pub recent_summary: Option<String>,
+    pub mode: Option<EnhanceMode>,
+    pub vanished_context: Option<String>,
+    pub files: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub style_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +97,8 @@ pub struct Edit {
     text: String,
     changed: bool,
     latency_ms: u64,
+    route: &'static str,
+    history_id: String,
 }
 
 pub async fn handle(
@@ -69,7 +113,13 @@ pub async fn handle(
         return Err(Error(400, "invalid_text"));
     }
     let mut text = fix_base(&draft.text);
-    let mut resolved_repo: Option<String> = None;
+    let mut resolved_repo: Option<String> = draft
+        .context
+        .as_ref()
+        .and_then(|c| c.repo.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut matched_rules: Vec<String> = Vec::new();
     let mut det_fixed_opt: Option<String> = None;
     let mode_name = match draft.mode {
@@ -78,13 +128,15 @@ pub async fn handle(
         Mode::Enhance => "enhance",
     };
 
-    match draft.mode {
-        Mode::Fix => {}
+    let route = match draft.mode {
+        Mode::Fix => "deterministic",
         Mode::Rephrase => {
             if let Some(gateway) = gateway {
                 text = gateway.rephrase(&app.http, &text).await?;
+                "gateway"
             } else {
                 shorten_request(&mut text);
+                "deterministic"
             }
         }
         Mode::Enhance => {
@@ -103,44 +155,67 @@ pub async fn handle(
                 resolved_repo.as_deref(),
                 &matched_rules,
             );
-            if let Some(gateway) = gateway {
-                text = gateway
-                    .enhance_with_system(&app.http, &system_prompt, &text)
-                    .await?;
-            } else if let Some(enhancer) = enhancer {
-                text = enhancer
-                    .enhance(&system_prompt, &text, &profile.llm.thinking)
-                    .await?;
-            } else {
-                return Err(Error(503, "rewrite_unavailable"));
-            }
+            let (enhanced, used_route) = match (gateway, enhancer) {
+                (Some(gw), enh_opt) => {
+                    match gw
+                        .enhance_with_system(&app.http, &system_prompt, &text)
+                        .await
+                    {
+                        Ok(out) => (out, "gateway"),
+                        Err(e) if matches!(e.0, 503 | 504) => {
+                            if let Some(enh) = enh_opt {
+                                let out = enh
+                                    .enhance(&system_prompt, &text, &profile.llm.thinking)
+                                    .await?;
+                                (out, "omp")
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                (None, Some(enh)) => {
+                    let out = enh
+                        .enhance(&system_prompt, &text, &profile.llm.thinking)
+                        .await?;
+                    (out, "omp")
+                }
+                (None, None) => return Err(Error(503, "rewrite_unavailable")),
+            };
+            text = enhanced;
+            used_route
         }
-    }
+    };
     let latency_ms = start.elapsed().as_millis() as u64;
     let changed = text != draft.text;
-    if matches!(draft.mode, Mode::Enhance) {
-        let harness = draft
-            .context
-            .as_ref()
-            .and_then(|c| c.harness.as_deref());
-        let entry = voice_profile::make_history_entry(
-            "enhance",
-            Some(mode_name),
-            &draft.text,
-            det_fixed_opt.as_deref(),
-            Some(&text),
-            resolved_repo.as_deref(),
-            harness,
-            matched_rules,
-            latency_ms,
-            changed,
-        );
-        voice_profile::append_history(&app.home, entry);
-    }
+    let harness = draft
+        .context
+        .as_ref()
+        .and_then(|c| c.harness.as_deref());
+    let (kind, det_for_hist, enh_for_hist) = match draft.mode {
+        Mode::Enhance => ("enhance", det_fixed_opt.as_deref(), Some(text.as_str())),
+        Mode::Fix | Mode::Rephrase => ("rewrite", changed.then_some(text.as_str()), None),
+    };
+    let entry = voice_profile::make_history_entry(
+        kind,
+        Some(mode_name),
+        &draft.text,
+        det_for_hist,
+        enh_for_hist,
+        resolved_repo.as_deref(),
+        harness,
+        matched_rules,
+        latency_ms,
+        changed,
+    );
+    let history_id = voice_profile::append_history(&app.home, entry);
     Ok(Json(Edit {
         changed,
         text,
         latency_ms,
+        route,
+        history_id,
     }))
 }
 

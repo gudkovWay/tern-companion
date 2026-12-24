@@ -223,11 +223,13 @@ fn stt_postfix_rewrites_observed_glossary_terms_and_preserves_raw_text() {
         json!({"text":"проверь p2nd и ВТ клин Ап","inferenceMs":123}),
     )
     .unwrap();
-    let entry = apply_stt_postfix(home.path(), &mut payload).unwrap();
+    let entry = apply_stt_postfix(home.path(), &mut payload, None, Some(7)).unwrap();
     assert_eq!(payload["text"], "проверь p2p-frontend и wt cleanup");
     assert_eq!(payload["rawText"], "проверь p2nd и ВТ клин Ап");
     assert_eq!(payload["noSpeech"], false);
     assert_eq!(payload["inferenceMs"], 123);
+    assert_eq!(payload["historyId"], entry.id);
+    assert_eq!(payload["epoch"], 7);
     assert!(entry.changed);
     assert_eq!(entry.raw, "проверь p2nd и ВТ клин Ап");
     assert_eq!(
@@ -237,8 +239,10 @@ fn stt_postfix_rewrites_observed_glossary_terms_and_preserves_raw_text() {
     assert!(!entry.matched_rules.is_empty());
 
     let mut unchanged = stt_result(StatusCode::OK, json!({"text":"чистый текст"})).unwrap();
-    let entry2 = apply_stt_postfix(home.path(), &mut unchanged).unwrap();
+    let entry2 = apply_stt_postfix(home.path(), &mut unchanged, None, None).unwrap();
     assert_eq!(unchanged["text"], "чистый текст");
+    assert_eq!(unchanged["historyId"], entry2.id);
+    assert!(unchanged.get("epoch").is_none());
     assert!(unchanged.get("rawText").is_none());
     assert!(unchanged.get("matchedRules").is_none());
     assert!(!entry2.changed);
@@ -440,9 +444,20 @@ mod rewrite_api {
             assert_eq!(response.headers()["cache-control"], "no-store");
             let body = response.json::<Value>().await.unwrap();
             assert!(body["latencyMs"].is_u64());
+            assert!(
+                body["historyId"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
             assert_eq!(
                 body,
-                json!({"text":expected,"changed":input!=expected,"latencyMs":body["latencyMs"]})
+                json!({
+                    "text": expected,
+                    "changed": input != expected,
+                    "latencyMs": body["latencyMs"],
+                    "route": "deterministic",
+                    "historyId": body["historyId"],
+                })
             );
         }
         let denied = client
@@ -787,6 +802,256 @@ mod rewrite_api {
             )
             .await;
         assert_eq!(upserted["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn enhance_prefers_gateway_injects_rich_context_and_falls_back_to_omp() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured_sys = dir.path().join("sys-prompt.txt");
+        let stub = dir.path().join("omp-stub");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   if [ \"$1\" = \"--system-prompt\" ]; then\n\
+                     cp \"$2\" '{}'\n\
+                     shift 2\n\
+                     continue\n\
+                   fi\n\
+                   shift\n\
+                 done\n\
+                 printf 'Fallback OMP enhanced prompt. Пока не пушь.\\n'\n",
+                captured_sys.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let captured_gw_system = Arc::new(Mutex::new(String::new()));
+        let gw_cap = captured_gw_system.clone();
+        let gw_backend = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let gw_cap = gw_cap.clone();
+                async move {
+                    *gw_cap.lock().unwrap() = body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    Json(json!({
+                        "choices": [{
+                            "message": {"content": "Проверь ошибку сборки из пропавшего тоста в ветке feat/skydive. Пока не пушь."},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let (gw_port, gw_server) = serve(gw_backend).await;
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        let app = Service::new(
+            home.path().into(),
+            "private".into(),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+        let gateway = Arc::new(rewrite::Gateway::new(gw_port, "local-fast".into(), None));
+        let enhancer = Arc::new(rewrite::Enhancer::new(stub, "@smol".into()));
+        let f = Fixture {
+            home,
+            route: router_with_enhancer(app, Some(gateway), Some(enhancer)),
+            mock: Arc::new(Mock::default()),
+            system: Arc::new(MockSystem::default()),
+            key: SigningKey::from_slice(&[7; 32]).unwrap(),
+        };
+
+        // Health reports gateway route + ring/handoff availability
+        let health_res = f
+            .route
+            .clone()
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), 200);
+        let health_json: Value = serde_json::from_slice(
+            &to_bytes(health_res.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health_json["ok"], true);
+        assert_eq!(health_json["enhancerRoute"], "gateway");
+
+        // Enhance prefers live gateway and injects branch/recentSummary/mode/vanishedContext/files/skills/styleHint
+        let via_gw = f
+            .request(
+                PATH,
+                json!({
+                    "mode": "enhance",
+                    "text": "посмотри что пропало слева, пока не пушь",
+                    "context": {
+                        "repo": "tern-companion",
+                        "branch": "feat/skydive-companion",
+                        "harness": "agy",
+                        "mode": "code_prompt",
+                        "recentSummary": "Updated /v1/rewrite handler",
+                        "vanishedContext": "Toast: cargo check failed in src/ring.rs:42",
+                        "files": ["src/rewrite.rs", "src/ring.rs"],
+                        "skills": ["repository-testing"],
+                        "styleHint": "ultra-compact bullet points"
+                    }
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(via_gw["route"], "gateway");
+        assert!(via_gw["historyId"].as_str().is_some_and(|s| !s.is_empty()));
+        let sys_prompt = captured_gw_system.lock().unwrap().clone();
+        for needle in [
+            "branch: feat/skydive-companion",
+            "recent: Updated /v1/rewrite handler",
+            "mode: code_prompt",
+            "vanishedContext",
+            "cargo check failed in src/ring.rs:42",
+            "files: src/rewrite.rs, src/ring.rs",
+            "skills: repository-testing",
+            "styleHint: ultra-compact bullet points",
+        ] {
+            assert!(
+                sys_prompt.contains(needle),
+                "expected '{needle}' in system prompt:\n{sys_prompt}"
+            );
+        }
+
+        // Verify historyId is persisted and addressable via /v1/voice/feedback
+        let hist_id = via_gw["historyId"].as_str().unwrap().to_owned();
+        f.call(
+            "/v1/voice/feedback",
+            json!({"id": hist_id, "userFinal": "Проверь ошибку сборки. Не пушь."}),
+            200,
+        )
+        .await;
+
+        // Shut down gateway -> enhance gracefully falls back to omp and reports route="omp"
+        gw_server.abort();
+        let _ = gw_server.await;
+        let via_omp = f
+            .request(
+                PATH,
+                json!({
+                    "mode": "enhance",
+                    "text": "посмотри что пропало слева, пока не пушь",
+                    "context": {
+                        "branch": "feat/skydive-companion",
+                        "mode": "command_note",
+                        "vanishedContext": "Build warning: unused variable"
+                    }
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(via_omp["route"], "omp");
+        assert!(via_omp["historyId"].as_str().is_some_and(|s| !s.is_empty()));
+        let omp_sys = fs::read_to_string(&captured_sys).unwrap();
+        assert!(omp_sys.contains("mode: command_note"));
+        assert!(omp_sys.contains("Build warning: unused variable"));
+    }
+
+    #[tokio::test]
+    async fn stt_endpoint_accepts_repo_and_epoch_applies_repo_glossary_and_returns_history_id() {
+        let stt_backend = Router::new()
+            .route("/health", get(|| async { Json(json!({"ok": true, "loaded": true})) }))
+            .route(
+                "/v1/stt",
+                post(|| async {
+                    Json(json!({
+                        "text": "проверь репоспецифик терм",
+                        "inferenceMs": 88,
+                        "noSpeech": false
+                    }))
+                }),
+            );
+        let (stt_port, stt_server) = serve(stt_backend).await;
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+
+        // Add a deterministic repo-scoped glossary rule for repo "demo"
+        let mut profile = voice_profile::default_profile();
+        profile.glossary.push(voice_profile::GlossaryEntry {
+            canonical: "RepoScopedTerm".into(),
+            aliases: vec!["репоспецифик терм".into()],
+            repos: vec!["demo".into()],
+            note: None,
+            deterministic: true,
+        });
+        voice_profile::save_profile(home.path(), &profile).unwrap();
+
+        let app = Service::new_with_stt(
+            home.path().into(),
+            "private".into(),
+            format!("http://127.0.0.1:{stt_port}"),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+        let route = router_with_enhancer(app, None, None);
+
+        // Call /v1/stt?repo=demo&epoch=42
+        let req = Request::post("/v1/stt?repo=demo&epoch=42")
+            .header("Authorization", AUTH)
+            .header("Content-Type", "audio/wav")
+            .body(Body::from(vec![0u8; 32]))
+            .unwrap();
+        let resp = route.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["text"], "проверь RepoScopedTerm");
+        assert_eq!(body["rawText"], "проверь репоспецифик терм");
+        assert_eq!(body["epoch"], 42);
+        let history_id = body["historyId"].as_str().expect("historyId missing");
+        assert!(!history_id.is_empty());
+
+        // Verify history entry saved with resolvedRepo = "demo" and matching id
+        let hist_resp = route
+            .clone()
+            .oneshot(
+                Request::get("/v1/voice/history?limit=5")
+                    .header("Authorization", AUTH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let hist_json: Value =
+            serde_json::from_slice(&to_bytes(hist_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(hist_json["entries"][0]["id"], history_id);
+        assert_eq!(hist_json["entries"][0]["resolvedRepo"], "demo");
+
+        // Health with no gateway/enhancer reports deterministic + live mock stt
+        let health_resp = route
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let health_json: Value = serde_json::from_slice(
+            &to_bytes(health_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health_json["stt"]["loaded"], true);
+        assert_eq!(health_json["enhancerRoute"], "deterministic");
+
+        stt_server.abort();
     }
 }
 mod pairing {

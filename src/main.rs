@@ -41,6 +41,7 @@ impl IntoResponse for Error {
 struct Service {
     home: PathBuf,
     token: String,
+    stt_url: String,
     pairing: std::sync::Mutex<auth::Pairing>,
     devices: auth::Devices,
     gitlab: Arc<dyn gitlab::GitLabExecutor>,
@@ -60,6 +61,17 @@ impl Service {
         gitlab: Arc<dyn gitlab::GitLabExecutor>,
         system: Arc<dyn system::SystemExecutor>,
     ) -> Result<App> {
+        Self::new_with_stt(home, token, STT.to_owned(), pairing, gitlab, system)
+    }
+
+    fn new_with_stt(
+        home: PathBuf,
+        token: String,
+        stt_url: String,
+        pairing: auth::Pairing,
+        gitlab: Arc<dyn gitlab::GitLabExecutor>,
+        system: Arc<dyn system::SystemExecutor>,
+    ) -> Result<App> {
         let devices = auth::Devices::open(home.join(".local/share/tern-companion/devices.json"))?;
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -70,6 +82,7 @@ impl Service {
         Ok(Arc::new(Self {
             home,
             token,
+            stt_url,
             pairing: std::sync::Mutex::new(pairing),
             devices,
             gitlab,
@@ -123,11 +136,17 @@ async fn access(State(app): State<App>, req: Request, next: Next) -> Response {
     response
 }
 
-async fn health(State(app): State<App>) -> Json<Value> {
+async fn health(
+    State((app, gateway, enhancer)): State<(
+        App,
+        Option<Arc<rewrite::Gateway>>,
+        Option<Arc<rewrite::Enhancer>>,
+    )>,
+) -> Json<Value> {
     let status = async {
         let r = app
             .http
-            .get(format!("{STT}/health"))
+            .get(format!("{}/health", app.stt_url))
             .send()
             .await
             .ok()?
@@ -140,13 +159,26 @@ async fn health(State(app): State<App>) -> Json<Value> {
         .ok()
         .flatten()
         .unwrap_or(json!({"ok":false}));
-    Json(json!({"ok":true,"stt":stt}))
+    let enhancer_route = if gateway.is_some() {
+        "gateway"
+    } else if enhancer.is_some() {
+        "omp"
+    } else {
+        "deterministic"
+    };
+    Json(json!({
+        "ok": true,
+        "stt": stt,
+        "enhancerRoute": enhancer_route,
+    }))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AudioQuery {
     format: Option<String>,
+    repo: Option<String>,
+    epoch: Option<u64>,
 }
 async fn stt(
     State(app): State<App>,
@@ -162,7 +194,12 @@ async fn stt(
         Some("pcm16le") => "?format=pcm16le",
         _ => return Err(Error(400, "invalid_format")),
     };
-    let mut req = app.http.post(format!("{STT}/v1/stt{suffix}"));
+    let repo = match q.repo.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(r) if r.len() <= 128 && !r.chars().any(char::is_control) => Some(r.to_owned()),
+        _ => return Err(Error(400, "invalid_repo")),
+    };
+    let mut req = app.http.post(format!("{}/v1/stt{suffix}", app.stt_url));
     if let Some(t) = headers.get(header::CONTENT_TYPE) {
         req = req.header(header::CONTENT_TYPE, t);
     }
@@ -180,9 +217,15 @@ async fn stt(
     }
     let body = r.json::<Value>().await.map_err(upstream)?;
     let mut normalized = stt_result(status, body)?;
-    if status.is_success() && normalized["noSpeech"] != true {
-        if let Some(entry) = apply_stt_postfix(&app.home, &mut normalized) {
-            voice_profile::append_history(&app.home, entry);
+    if status.is_success() {
+        if normalized["noSpeech"] != true {
+            if let Some(entry) =
+                apply_stt_postfix(&app.home, &mut normalized, repo.as_deref(), q.epoch)
+            {
+                voice_profile::append_history(&app.home, entry);
+            }
+        } else if let Some(ep) = q.epoch {
+            normalized["epoch"] = json!(ep);
         }
     }
     Ok((status, Json(normalized)).into_response())
@@ -191,10 +234,12 @@ async fn stt(
 fn apply_stt_postfix(
     home: &std::path::Path,
     normalized: &mut Value,
+    repo: Option<&str>,
+    epoch: Option<u64>,
 ) -> Option<voice_profile::HistoryEntry> {
     let raw_text = normalized["text"].as_str()?.to_owned();
     let profile = voice_profile::load_or_init_profile(home);
-    let (fixed_text, matched_rules) = voice_profile::fix_with_profile(&raw_text, &profile, None);
+    let (fixed_text, matched_rules) = voice_profile::fix_with_profile(&raw_text, &profile, repo);
     let changed = fixed_text != raw_text;
     let latency_ms = normalized["inferenceMs"].as_u64().unwrap_or(0);
     if changed {
@@ -202,18 +247,23 @@ fn apply_stt_postfix(
         normalized["rawText"] = json!(raw_text);
         normalized["matchedRules"] = json!(matched_rules);
     }
-    Some(voice_profile::make_history_entry(
+    let entry = voice_profile::make_history_entry(
         "stt",
         None,
         &raw_text,
         changed.then_some(fixed_text.as_str()),
         None,
-        None,
+        repo,
         None,
         matched_rules,
         latency_ms,
         changed,
-    ))
+    );
+    normalized["historyId"] = json!(entry.id);
+    if let Some(ep) = epoch {
+        normalized["epoch"] = json!(ep);
+    }
+    Some(entry)
 }
 
 fn stt_result(status: StatusCode, mut body: Value) -> Result<Value> {
@@ -240,7 +290,10 @@ fn router_with_enhancer(
     enhancer: Option<Arc<rewrite::Enhancer>>,
 ) -> Router {
     Router::new()
-        .route("/v1/health", get(health))
+        .route(
+            "/v1/health",
+            get(health).with_state((app.clone(), gateway.clone(), enhancer.clone())),
+        )
         .route("/v1/projects", get(projects::list))
         .route("/v1/projects/{id}", get(projects::one))
         .route(
