@@ -18,6 +18,7 @@ mod control;
 mod gitlab;
 mod projects;
 mod rewrite;
+mod ring;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,7 @@ struct Service {
     mutations: tokio::sync::Mutex<()>,
     system_mutations: tokio::sync::Mutex<()>,
     inventory: projects::Inventory,
+    ring: ring::Ring,
 }
 type App = Arc<Service>;
 
@@ -91,6 +93,7 @@ impl Service {
             mutations: tokio::sync::Mutex::new(()),
             system_mutations: tokio::sync::Mutex::new(()),
             inventory: projects::Inventory::default(),
+            ring: ring::Ring::default(),
         }))
     }
 }
@@ -170,6 +173,7 @@ async fn health(
         "ok": true,
         "stt": stt,
         "enhancerRoute": enhancer_route,
+        "ringAvailable": true,
     }))
 }
 
@@ -327,6 +331,16 @@ fn router_with_enhancer(
                 .with_state((app.clone(), gateway, enhancer))
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/v1/ring/push",
+            post(ring::push).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route("/v1/ring/recent", get(ring::recent))
+        .route(
+            "/v1/ring/query",
+            post(ring::query).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/v1/ring/purge", post(ring::purge))
         .route("/v1/auth/register-device", post(auth::register))
         .route(
             "/v1/auth/pair-claim",

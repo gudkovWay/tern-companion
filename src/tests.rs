@@ -886,6 +886,7 @@ mod rewrite_api {
         .unwrap();
         assert_eq!(health_json["ok"], true);
         assert_eq!(health_json["enhancerRoute"], "gateway");
+        assert_eq!(health_json["ringAvailable"], true);
 
         // Enhance prefers live gateway and injects branch/recentSummary/mode/vanishedContext/files/skills/styleHint
         let via_gw = f
@@ -1935,5 +1936,269 @@ mod system_api {
             *f.system.power_actions.lock().unwrap(),
             vec![system::PowerAction::Poweroff, system::PowerAction::Reboot]
         );
+    }
+}
+
+mod ring_api {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn ring_enforces_60s_ttl_dedup_byte_bound_and_privacy_filter() {
+        let r = ring::Ring::default();
+        let t0 = Instant::now();
+
+        // Fail-closed privacy exclusions across source, title, and text
+        for (source, title, text) in [
+            ("nvim", ".env.production", "PORT=3000"),
+            ("firefox", "Bitwarden Vault", "Login"),
+            ("desktop", "1Password", "Unlock"),
+            ("desktop", "KeePassXC", "Database"),
+            ("terminal", "shell", "running ssh-add ~/.ssh/id_ed25519"),
+            ("terminal", "gpg-agent", "sign commit"),
+            ("android", "FLAG_SECURE", "hidden"),
+            ("browser", "My Banking App", "Balance"),
+            ("toast", "Auth", "Bearer eyJhbGciOi..."),
+            ("curl", "Debug", "https://api.example?token=xyz"),
+            ("editor", "Config", "client_secret = abc"),
+            ("dialog", "Enter password", "please confirm"),
+        ] {
+            let res = r
+                .push_at(
+                    ring::PushRequest {
+                        slot: ring::Slot::Left,
+                        source: source.into(),
+                        title: title.into(),
+                        text: text.into(),
+                        vanished: false,
+                        epoch: None,
+                    },
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(
+                res,
+                ring::PushOutcome::SkippedPrivacy,
+                "expected privacy skip for ({source}, {title}, {text})"
+            );
+        }
+        assert!(r.recent_at(20, t0).is_empty());
+
+        // Deduplication updates timestamp & vanished without duplicating entries
+        let first = r
+            .push_at(
+                ring::PushRequest {
+                    slot: ring::Slot::Left,
+                    source: "hyprland".into(),
+                    title: "cargo check".into(),
+                    text: "error[E0308]: mismatched types".into(),
+                    vanished: false,
+                    epoch: Some(1),
+                },
+                t0,
+            )
+            .unwrap();
+        let first_id = match first {
+            ring::PushOutcome::Stored { id, count } => {
+                assert_eq!(count, 1);
+                id
+            }
+            _ => panic!("expected stored"),
+        };
+
+        let second = r
+            .push_at(
+                ring::PushRequest {
+                    slot: ring::Slot::Left,
+                    source: "hyprland".into(),
+                    title: "cargo check".into(),
+                    text: "error[E0308]: mismatched types".into(),
+                    vanished: true,
+                    epoch: Some(2),
+                },
+                t0 + Duration::from_secs(10),
+            )
+            .unwrap();
+        match second {
+            ring::PushOutcome::Stored { id, count } => {
+                assert_eq!(id, first_id);
+                assert_eq!(count, 1);
+            }
+            _ => panic!("expected deduped stored"),
+        }
+        let recent_mid = r.recent_at(10, t0 + Duration::from_secs(15));
+        assert_eq!(recent_mid.len(), 1);
+        assert_eq!(recent_mid[0].vanished, true);
+        assert_eq!(recent_mid[0].epoch, Some(2));
+        assert_eq!(recent_mid[0].age_sec, 5);
+
+        // Expires strictly after 60s TTL (refreshed at t0+10s -> gone at t0+70s)
+        assert!(r.recent_at(10, t0 + Duration::from_secs(70)).is_empty());
+        assert_eq!(r.total_bytes(), 0);
+
+        // 16 MiB bound evicts oldest entries cleanly
+        let chunk = "x".repeat(4 * 1024 * 1024);
+        for i in 0..5 {
+            r.push_at(
+                ring::PushRequest {
+                    slot: ring::Slot::Center,
+                    source: "capture".into(),
+                    title: format!("frame-{i}"),
+                    text: chunk.clone(),
+                    vanished: false,
+                    epoch: Some(i as u64),
+                },
+                t0 + Duration::from_secs(71 + i as u64),
+            )
+            .unwrap();
+        }
+        assert!(r.total_bytes() <= ring::MAX_BYTES);
+        let kept = r.recent_at(10, t0 + Duration::from_secs(80));
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0].title, "frame-4");
+    }
+
+    #[tokio::test]
+    async fn ring_http_push_recent_spatial_query_privacy_and_purge() {
+        let f = Fixture::new().await;
+
+        // Requires Bearer auth & rejects Origin
+        let unauth = Request::get("/v1/ring/recent").body(Body::empty()).unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let browser = Request::post("/v1/ring/purge")
+            .header("Authorization", AUTH)
+            .header("Origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(browser).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Privacy filter over HTTP
+        let skipped = f
+            .call(
+                "/v1/ring/push",
+                json!({
+                    "slot": "left",
+                    "source": "alacritty",
+                    "title": ".env",
+                    "text": "API_KEY=12345"
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(skipped, json!({"ok": true, "skipped": "privacy"}));
+
+        // Push entries across left (vanished + non-vanished), right, and phone
+        let p1 = f
+            .call(
+                "/v1/ring/push",
+                json!({
+                    "slot": "left",
+                    "source": "dunst",
+                    "title": "Build failed",
+                    "text": "panic in src/ring.rs:88",
+                    "vanished": true,
+                    "epoch": 10
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(p1["count"], 1);
+        assert!(p1["id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        f.call(
+            "/v1/ring/push",
+            json!({
+                "slot": "left",
+                "source": "kitty",
+                "title": "Terminal",
+                "text": "git status clean",
+                "vanished": false,
+                "epoch": 11
+            }),
+            200,
+        )
+        .await;
+
+        f.call(
+            "/v1/ring/push",
+            json!({
+                "slot": "right",
+                "source": "browser",
+                "title": "GitLab MR !42",
+                "text": "Pipeline green on dev",
+                "vanished": false
+            }),
+            200,
+        )
+        .await;
+
+        f.call(
+            "/v1/ring/push",
+            json!({
+                "slot": "phone",
+                "source": "tern-android",
+                "title": "Shared article",
+                "text": "https://example.org/rust-tips",
+                "vanished": true
+            }),
+            200,
+        )
+        .await;
+
+        // Recent returns ttlSec=60 and entries newest-first
+        let recent = f.call("/v1/ring/recent?limit=2", Value::Null, 200).await;
+        assert_eq!(recent["ttlSec"], 60);
+        assert_eq!(recent["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(recent["entries"][0]["slot"], "phone");
+
+        // RU spatial query ("что только что пропало слева?") prioritizes vanished entry on left
+        let q_left = f
+            .call(
+                "/v1/ring/query",
+                json!({"query": "что только что пропало слева?"}),
+                200,
+            )
+            .await;
+        assert_eq!(q_left["detectedSlot"], "left");
+        assert_eq!(q_left["best"]["title"], "Build failed");
+        assert_eq!(q_left["best"]["vanished"], true);
+        assert_eq!(q_left["matches"].as_array().unwrap().len(), 2);
+
+        // EN spatial query ("what is on the right monitor") selects right slot
+        let q_right = f
+            .call(
+                "/v1/ring/query",
+                json!({"query": "what is on the right monitor?"}),
+                200,
+            )
+            .await;
+        assert_eq!(q_right["detectedSlot"], "right");
+        assert_eq!(q_right["best"]["title"], "GitLab MR !42");
+
+        // RU phone query ("что на телефоне") selects phone slot
+        let q_phone = f
+            .call(
+                "/v1/ring/query",
+                json!({"query": "что было на телефоне"}),
+                200,
+            )
+            .await;
+        assert_eq!(q_phone["detectedSlot"], "phone");
+        assert_eq!(q_phone["best"]["title"], "Shared article");
+
+        // Substring false-positive guard: "copyright" must not detect right slot
+        assert_eq!(ring::detect_slot("copyright notice"), None);
+
+        // Purge wipes RAM unconditionally
+        let purged = f.call("/v1/ring/purge", json!({}), 200).await;
+        assert_eq!(purged, json!({"ok": true, "purged": 4}));
+        let after = f.call("/v1/ring/recent?limit=20", Value::Null, 200).await;
+        assert!(after["entries"].as_array().unwrap().is_empty());
     }
 }
