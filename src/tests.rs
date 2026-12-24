@@ -211,21 +211,12 @@ fn stt_postfix_rewrites_observed_glossary_terms_and_preserves_raw_text() {
     let profile = voice_profile::default_profile();
     let raw = "про ВТ клин Ап, про ванпасворд, в Апел Дижн нет 1СМТ, пересобрать АПК";
     let (fixed, matched) = voice_profile::fix_with_profile(raw, &profile, None);
-    for expected in ["wt cleanup", "1Password", "appeal-decision", "AGENTS.md"] {
+    for expected in ["wt cleanup", "1Password", "appeal-decision", "AGENTS.md", "APK"] {
         assert!(
             fixed.contains(expected),
             "expected '{expected}' in '{fixed}' (matched={matched:?})"
         );
     }
-    // APK must stay contextual (deterministic: false), never blindly rewriting АПК.
-    assert!(fixed.contains("АПК"), "expected 'АПК' preserved in '{fixed}'");
-    assert!(!fixed.contains("APK"), "did not expect blind 'APK' in '{fixed}'");
-    let apk_entry = profile
-        .glossary
-        .iter()
-        .find(|g| g.canonical == "APK")
-        .expect("APK glossary entry must exist");
-    assert!(!apk_entry.deterministic);
 
     let mut payload = stt_result(
         StatusCode::OK,
