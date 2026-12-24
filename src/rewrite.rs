@@ -140,14 +140,30 @@ pub async fn handle(
             }
         }
         Mode::Enhance => {
+            let is_ru_chat = matches!(
+                draft.context.as_ref().and_then(|c| c.mode),
+                Some(EnhanceMode::RuChat)
+            );
             let profile = voice_profile::load_or_init_profile(&app.home);
-            let catalog = voice_profile::discover_catalog(&app.home);
-            resolved_repo = voice_profile::resolve_repo(&catalog, draft.context.as_ref());
-            let (profile_fixed, rules) =
-                voice_profile::fix_with_profile(&text, &profile, resolved_repo.as_deref());
-            text = profile_fixed;
-            det_fixed_opt = Some(text.clone());
-            matched_rules = rules;
+            let catalog = if is_ru_chat {
+                voice_profile::Catalog {
+                    repos: Vec::new(),
+                    skills: Vec::new(),
+                }
+            } else {
+                voice_profile::discover_catalog(&app.home)
+            };
+            if is_ru_chat {
+                resolved_repo = None;
+                det_fixed_opt = Some(text.clone());
+            } else {
+                resolved_repo = voice_profile::resolve_repo(&catalog, draft.context.as_ref());
+                let (profile_fixed, rules) =
+                    voice_profile::fix_with_profile(&text, &profile, resolved_repo.as_deref());
+                text = profile_fixed;
+                det_fixed_opt = Some(text.clone());
+                matched_rules = rules;
+            }
             let system_prompt = voice_profile::build_enhance_system_prompt(
                 &profile,
                 &catalog,
@@ -574,16 +590,128 @@ fn validate_output(input: &str, raw_output: &str, strict_constraints: bool) -> R
     Ok(output.to_owned())
 }
 
+fn strip_line_col(s: &str) -> &str {
+    let mut cur = s;
+    for _ in 0..2 {
+        if let Some((head, tail)) = cur.rsplit_once(':')
+            && !head.is_empty()
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            cur = head;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn is_code_filename(clean: &str) -> bool {
+    const CODE_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "py", "java", "kt", "go", "md", "toml", "yaml", "yml",
+        "json", "css", "html", "sh", "luau", "sql", "apk", "wgsl", "c", "cpp", "h", "hpp",
+    ];
+    let base = strip_line_col(clean);
+    let file = base.rsplit('/').next().unwrap_or(base);
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    CODE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn is_rel_code_path(clean: &str) -> bool {
+    if clean.starts_with('/')
+        || clean.starts_with("~/")
+        || clean.starts_with("http://")
+        || clean.starts_with("https://")
+        || !clean.contains('/')
+    {
+        return false;
+    }
+    let base = strip_line_col(clean);
+    if !base
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        return false;
+    }
+    let segments: Vec<&str> = base.split('/').collect();
+    if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+    if segments.len() >= 3 || is_code_filename(clean) {
+        return true;
+    }
+    const CODE_DIRS: &[&str] = &[
+        "src",
+        "app",
+        "lib",
+        "tests",
+        "test",
+        "tools",
+        "scripts",
+        "config",
+        "docs",
+        "packages",
+        "crates",
+        "cmd",
+        "internal",
+        "pkg",
+        "web",
+        "api",
+        "client",
+        "server",
+        "components",
+        "pages",
+        "services",
+        "modules",
+        "utils",
+        "migrations",
+        "payments",
+        "view",
+        "styles",
+    ];
+    let has_code_dir = CODE_DIRS.iter().any(|d| segments[0].eq_ignore_ascii_case(d));
+    let last_has_ext = segments
+        .last()
+        .is_some_and(|last| last.contains('.') && !last.starts_with('.') && !last.ends_with('.'));
+    let has_code_punct = segments
+        .iter()
+        .any(|s| s.contains('_') || s.contains('-') || s.bytes().any(|b| b.is_ascii_digit()));
+    has_code_dir || last_has_ext || has_code_punct
+}
+
+fn trim_token_punct(token: &str) -> &str {
+    let trimmed = token
+        .trim_start_matches(['(', '[', '{', '"', '\'', '`'])
+        .trim_end_matches([')', ']', '}', '"', '\'', '`', ',', '.', ';', '!', '?']);
+    trimmed.strip_suffix(':').unwrap_or(trimmed)
+}
+
 fn enhance_tokens_preserved(input: &str, output: &str) -> bool {
     for token in input.split_whitespace() {
-        let clean =
-            token.trim_matches(['(', ')', '[', ']', '{', '}', '"', '\'', '`', ',', '.', ';', ':']);
+        let clean = trim_token_punct(token);
         let is_url = clean.starts_with("http://") || clean.starts_with("https://");
         let is_abs_path = clean.starts_with('/') && clean.len() > 2 && clean[1..].contains('/');
         let is_home_path = clean.starts_with("~/") && clean.len() > 2;
         let is_at_ref = clean.starts_with('@') && clean.len() > 2 && clean.contains('/');
         let is_flag = clean.starts_with("--") && clean.len() > 2;
-        if (is_url || is_abs_path || is_home_path || is_at_ref || is_flag)
+        let is_rel_path = is_rel_code_path(clean);
+        let is_filename = is_code_filename(clean);
+        if (is_url
+            || is_abs_path
+            || is_home_path
+            || is_at_ref
+            || is_flag
+            || is_rel_path
+            || is_filename)
             && !output.contains(clean)
         {
             return false;
@@ -604,7 +732,7 @@ fn enhance_tokens_preserved(input: &str, output: &str) -> bool {
     }
     // Preserve explicit slash commands like /swarm, /repo-deep-audit (ignore URLs/paths).
     for token in input.split_whitespace() {
-        let clean = token.trim_matches(['(', ')', '"', '\'', '`', ',', '.', ';', ':']);
+        let clean = trim_token_punct(token);
         if let Some(cmd) = clean.strip_prefix('/')
             && !cmd.is_empty()
             && !cmd.contains('/')
@@ -619,27 +747,256 @@ fn enhance_tokens_preserved(input: &str, output: &str) -> bool {
     true
 }
 
-fn negation_polarity_preserved(input: &str, output: &str) -> bool {
-    let lower_in = input.to_lowercase();
-    const STRONG_GUARDS: &[&str] = &[
-        "не пушь",
-        "не пуш",
-        "не коммить",
+fn clause_has_negated_stem(clause: &str, stems: &[&str]) -> bool {
+    const NEG_CUES: &[&str] = &[
+        "не ",
+        "нельзя",
+        "запрещ",
+        "без ",
+        "ничего",
         "пока не",
-        "ничего не",
-        "только разбор",
-        "не трогай",
-        "без коммитов",
-        "не удаляй",
-        "не реализуй",
-        "не делай",
-        "don't push",
-        "do not edit",
+        "воздержись",
+        "don't",
+        "do not",
+        "never",
+        "without ",
+        "no ",
+        "avoid ",
+        "skip ",
     ];
-    if !STRONG_GUARDS.iter().any(|g| lower_in.contains(g)) {
+    for stem in stems {
+        let mut search_from = 0usize;
+        while let Some(rel) = clause[search_from..].find(stem) {
+            let pos = search_from + rel;
+            search_from = pos + stem.len();
+
+            // Check a negation cue shortly before the stem inside this clause.
+            let before = &clause[..pos];
+            let near_before: String = before
+                .chars()
+                .rev()
+                .take(40)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let affirmative_prefix = before.ends_with("за") && !near_before.ends_with("не за");
+            if !affirmative_prefix && NEG_CUES.iter().any(|n| near_before.contains(n)) {
+                return true;
+            }
+
+            // Also allow post-positioned negation like "пуш не делай".
+            let after: String = clause[pos + stem.len()..].chars().take(24).collect();
+            if NEG_CUES.iter().any(|n| after.contains(n)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_category_negation(lower_out: &str, stems: &[&str], direct_phrases: &[&str]) -> bool {
+    if direct_phrases.iter().any(|p| lower_out.contains(p)) {
         return true;
     }
+    lower_out
+        .split(['.', '!', '?', ';', '\n', ','])
+        .any(|clause| clause_has_negated_stem(clause, stems))
+}
+
+fn negation_polarity_preserved(input: &str, output: &str) -> bool {
+    let lower_in = input.to_lowercase();
     let lower_out = output.to_lowercase();
+
+    let mut matched_category = false;
+
+    // 1. Push restriction
+    const PUSH_IN: &[&str] = &[
+        "не пушь",
+        "не пуш",
+        "без пуша",
+        "don't push",
+        "do not push",
+        "no push",
+        "without pushing",
+    ];
+    if PUSH_IN.iter().any(|g| lower_in.contains(g)) {
+        matched_category = true;
+        if !has_category_negation(
+            &lower_out,
+            &["пуш", "push"],
+            &[
+                "не пушь",
+                "не пуш",
+                "без пуша",
+                "don't push",
+                "do not push",
+                "no push",
+                "without push",
+            ],
+        ) {
+            return false;
+        }
+    }
+
+    // 2. Commit restriction
+    const COMMIT_IN: &[&str] = &[
+        "не коммить",
+        "не коммит",
+        "не комить",
+        "без коммитов",
+        "без коммита",
+        "don't commit",
+        "do not commit",
+        "no commit",
+        "without commit",
+    ];
+    if COMMIT_IN.iter().any(|g| lower_in.contains(g)) {
+        matched_category = true;
+        if !has_category_negation(
+            &lower_out,
+            &["коммит", "комит", "commit"],
+            &[
+                "не коммить",
+                "без коммитов",
+                "без коммита",
+                "don't commit",
+                "do not commit",
+                "no commit",
+                "without commit",
+            ],
+        ) {
+            return false;
+        }
+    }
+
+    // 3. Modify / touch / implement restriction
+    const MODIFY_IN: &[&str] = &[
+        "не трогай",
+        "не реализуй",
+        "ничего не реализуй",
+        "не меняй",
+        "не редактируй",
+        "не правь",
+        "не изменяй",
+        "без изменений",
+        "без правок",
+        "do not edit",
+        "don't edit",
+        "don't touch",
+        "do not touch",
+        "don't modify",
+        "do not modify",
+        "don't change",
+        "do not change",
+        "don't implement",
+        "do not implement",
+    ];
+    if MODIFY_IN.iter().any(|g| lower_in.contains(g)) {
+        matched_category = true;
+        if !has_category_negation(
+            &lower_out,
+            &[
+                "трог",
+                "реализ",
+                "меня",
+                "измен",
+                "редактир",
+                "прав",
+                "edit",
+                "touch",
+                "modify",
+                "change",
+                "implement",
+            ],
+            &[
+                "без изменений",
+                "без правок",
+                "без редактирования",
+                "без реализации",
+                "ничего не делай",
+                "ничего не трогай",
+                "ничего не меняй",
+                "ничего не реализуй",
+                "read-only",
+                "readonly",
+            ],
+        ) {
+            return false;
+        }
+    }
+
+    // 4. Delete restriction
+    const DELETE_IN: &[&str] = &[
+        "не удаляй",
+        "не удалять",
+        "без удаления",
+        "don't delete",
+        "do not delete",
+        "no delete",
+        "don't remove",
+        "do not remove",
+    ];
+    if DELETE_IN.iter().any(|g| lower_in.contains(g)) {
+        matched_category = true;
+        if !has_category_negation(
+            &lower_out,
+            &["удал", "стир", "delete", "remove", "drop"],
+            &[
+                "не удаляй",
+                "без удаления",
+                "don't delete",
+                "do not delete",
+                "no delete",
+                "don't remove",
+                "do not remove",
+            ],
+        ) {
+            return false;
+        }
+    }
+
+    // 5. Readonly restriction
+    const READONLY_IN: &[&str] = &[
+        "только разбор",
+        "только анализ",
+        "read-only",
+        "readonly",
+        "only analyze",
+        "only review",
+    ];
+    if READONLY_IN.iter().any(|g| lower_in.contains(g)) {
+        matched_category = true;
+        const READONLY_OUT: &[&str] = &[
+            "только разбор",
+            "только анализ",
+            "только провер",
+            "только просмотр",
+            "только оцен",
+            "только изуч",
+            "только объясн",
+            "только посмотр",
+            "read-only",
+            "readonly",
+            "only analyze",
+            "only review",
+            "review only",
+            "analysis only",
+        ];
+        if !READONLY_OUT.iter().any(|m| lower_out.contains(m)) {
+            return false;
+        }
+    }
+
+    if matched_category {
+        return true;
+    }
+
+    // Fallback for generic strong negations outside the 5 explicit categories.
+    const GENERIC_GUARDS: &[&str] = &["пока не", "ничего не", "не делай"];
+    if !GENERIC_GUARDS.iter().any(|g| lower_in.contains(g)) {
+        return true;
+    }
     const MARKERS: &[&str] = &[
         "не ",
         "ни ",
@@ -659,18 +1016,28 @@ fn negation_polarity_preserved(input: &str, output: &str) -> bool {
 }
 
 fn looks_like_execution_reply(output: &str) -> bool {
-    let trimmed = output.trim_start();
+    let lower = output.trim_start().to_lowercase();
     const PREFIXES: &[&str] = &[
-        "Конечно,",
-        "Хорошо, я ",
-        "Готово, ",
-        "Я проверил",
-        "Я исправил",
-        "Sure,",
-        "I have ",
-        "I've ",
+        "конечно,",
+        "конечно!",
+        "хорошо, я ",
+        "хорошо!",
+        "готово,",
+        "готово!",
+        "я проверил",
+        "я исправил",
+        "вот улучшенный",
+        "улучшенный промпт:",
+        "исправленный вариант:",
+        "исправленный текст:",
+        "sure,",
+        "sure!",
+        "i have ",
+        "i've ",
+        "here is",
+        "here's",
     ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+    PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 // Reject obvious semantic drift. This is a guardrail, not a proof of equivalence:

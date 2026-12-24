@@ -211,12 +211,21 @@ fn stt_postfix_rewrites_observed_glossary_terms_and_preserves_raw_text() {
     let profile = voice_profile::default_profile();
     let raw = "про ВТ клин Ап, про ванпасворд, в Апел Дижн нет 1СМТ, пересобрать АПК";
     let (fixed, matched) = voice_profile::fix_with_profile(raw, &profile, None);
-    for expected in ["wt cleanup", "1Password", "appeal-decision", "AGENTS.md", "APK"] {
+    for expected in ["wt cleanup", "1Password", "appeal-decision", "AGENTS.md"] {
         assert!(
             fixed.contains(expected),
             "expected '{expected}' in '{fixed}' (matched={matched:?})"
         );
     }
+    // APK must stay contextual (deterministic: false), never blindly rewriting АПК.
+    assert!(fixed.contains("АПК"), "expected 'АПК' preserved in '{fixed}'");
+    assert!(!fixed.contains("APK"), "did not expect blind 'APK' in '{fixed}'");
+    let apk_entry = profile
+        .glossary
+        .iter()
+        .find(|g| g.canonical == "APK")
+        .expect("APK glossary entry must exist");
+    assert!(!apk_entry.deterministic);
 
     let mut payload = stt_result(
         StatusCode::OK,
@@ -962,6 +971,299 @@ mod rewrite_api {
         let omp_sys = fs::read_to_string(&captured_sys).unwrap();
         assert!(omp_sys.contains("mode: command_note"));
         assert!(omp_sys.contains("Build warning: unused variable"));
+    }
+
+    #[tokio::test]
+    async fn ru_chat_mode_skips_dev_glossary_and_uses_dedicated_chat_prompt() {
+        let captured_system = Arc::new(Mutex::new(String::new()));
+        let captured_user = Arc::new(Mutex::new(String::new()));
+        let cap_sys = captured_system.clone();
+        let cap_usr = captured_user.clone();
+        let gw_backend = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let cap_sys = cap_sys.clone();
+                let cap_usr = cap_usr.clone();
+                async move {
+                    *cap_sys.lock().unwrap() = body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    *cap_usr.lock().unwrap() = body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    Json(json!({
+                        "choices": [{
+                            "message": {"content": "По АПК в этом году урожай нормальный получился."},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let (gw_port, gw_server) = serve(gw_backend).await;
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        // Even if a user profile has deterministic АПК->APK and p2nd->p2p-frontend,
+        // RuChat must skip dev deterministic glossary completely.
+        let mut profile = voice_profile::default_profile();
+        profile.glossary.push(voice_profile::GlossaryEntry {
+            canonical: "APK".into(),
+            aliases: vec!["АПК".into()],
+            repos: vec![],
+            note: None,
+            deterministic: true,
+        });
+        voice_profile::save_profile(home.path(), &profile).unwrap();
+
+        let app = Service::new(
+            home.path().into(),
+            "private".into(),
+            auth::Pairing::new(Some("pair".into()), None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+        let gateway = Arc::new(rewrite::Gateway::new(gw_port, "local-fast".into(), None));
+        let f = Fixture {
+            home,
+            route: router_with_enhancer(app, Some(gateway), None),
+            mock: Arc::new(Mock::default()),
+            system: Arc::new(MockSystem::default()),
+            key: SigningKey::from_slice(&[7; 32]).unwrap(),
+        };
+
+        // 1. /v1/voice/test skipLlm in ru_chat keeps АПК & p2nd untouched, strips base fillers
+        let dry = f
+            .call(
+                "/v1/voice/test",
+                json!({
+                    "text": "Ну, по АПК в этом году, эм, урожай p2nd",
+                    "context": {"mode": "ru_chat", "repo": "demo"},
+                    "skipLlm": true
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(dry["deterministicFix"], "по АПК в этом году, урожай p2nd");
+        assert!(dry["matchedRules"].as_array().unwrap().is_empty());
+        assert!(dry["resolvedRepo"].is_null());
+        assert!(dry["systemPromptChars"].as_u64().unwrap() < 1200);
+
+        // 2. Live /v1/rewrite in ru_chat sends clean chat prompt (no repos/skills/glossary/coding role)
+        let ok = f
+            .request(
+                PATH,
+                json!({
+                    "mode": "enhance",
+                    "text": "Короче, по АПК в этом году урожай нормальный получился",
+                    "context": {"mode": "ru_chat", "repo": "demo"}
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(ok["text"], "По АПК в этом году урожай нормальный получился.");
+        assert_eq!(captured_user.lock().unwrap().as_str(), "по АПК в этом году урожай нормальный получился");
+        let sys = captured_system.lock().unwrap().clone();
+        assert!(sys.contains("повседневных сообщений"));
+        assert!(sys.chars().count() < 1200, "ru_chat prompt too long: {}", sys.chars().count());
+        for forbidden in [
+            "ИИ-агентов разработки",
+            "Известные репозитории",
+            "Установленные скиллы",
+            "Персональный словарь STT",
+            "Примеры стиля",
+            "p2p-frontend",
+        ] {
+            assert!(
+                !sys.contains(forbidden),
+                "unexpected dev leakage '{forbidden}' in ru_chat system prompt:\n{sys}"
+            );
+        }
+
+        // 3. Dev mode (code_prompt) covers STT + keyboard telegraph (Alt+E) and forbids unasked additions
+        let dev_prompt = voice_profile::build_enhance_system_prompt(
+            &voice_profile::default_profile(),
+            &voice_profile::Catalog {
+                repos: vec![],
+                skills: vec![],
+            },
+            Some(&rewrite::RewriteContext {
+                mode: Some(rewrite::EnhanceMode::CodePrompt),
+                ..Default::default()
+            }),
+            None,
+            &[],
+        );
+        assert!(dev_prompt.contains("Alt+E"));
+        assert!(dev_prompt.contains("Не добавляй новых требований, вопросов или команд"));
+
+        gw_server.abort();
+    }
+
+    #[tokio::test]
+    async fn guardrails_preserve_relative_paths_filenames_multi_negations_and_reject_preambles() {
+        let gw_backend = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let input = body["messages"][1]["content"].as_str().unwrap_or_default();
+                let out = match input {
+                    // Relative path & filename tests
+                    s if s.contains("KEEP_FILES") => {
+                        "Исправь баг в src/rewrite.rs, payments/webhook.ts:84 и FloatingAssistantService.java (см. Cargo.toml)."
+                    }
+                    s if s.contains("DROP_REL_PATH") => {
+                        "Исправь баг в rewrite и FloatingAssistantService.java."
+                    }
+                    s if s.contains("DROP_JAVA_FILE") => {
+                        "Исправь баг в src/rewrite.rs и сервисе."
+                    }
+                    s if s.contains("DROP_LINE_PATH") => {
+                        "Исправь баг в webhook."
+                    }
+                    s if s.contains("CASUAL_SLASH") => {
+                        "Улучши интерфейс и дизайн."
+                    }
+                    // Multi-guard negation tests
+                    s if s.contains("KEEP_BOTH_GUARDS") => {
+                        "Исправь баг в src/rewrite.rs. Тесты не трогай и не пушь."
+                    }
+                    s if s.contains("DROP_PUSH_KEEP_TOUCH") => {
+                        "Исправь баг в src/rewrite.rs. Тесты не трогай."
+                    }
+                    s if s.contains("FLIP_PUSH_KEEP_TOUCH") => {
+                        "Исправь баг в src/rewrite.rs. Тесты не трогай, потом запушь."
+                    }
+                    s if s.contains("DROP_TOUCH_KEEP_PUSH") => {
+                        "Исправь баг в src/rewrite.rs. Не пушь."
+                    }
+                    s if s.contains("DROP_COMMIT_GUARD") => {
+                        "Проверь diff и не пушь."
+                    }
+                    s if s.contains("DROP_DELETE_GUARD") => {
+                        "Обнови ветку и оставь всё аккуратно."
+                    }
+                    s if s.contains("DROP_READONLY_GUARD") => {
+                        "Изучи модуль и исправь проблемы."
+                    }
+                    s if s.contains("KEEP_ALL_CATEGORIES") => {
+                        "Только анализ, без коммитов, без пуша, ничего не удаляй и не редактируй."
+                    }
+                    // Expanded preamble rejections
+                    s if s.contains("PREAMBLE_VOT") => "Вот улучшенный промпт: проверь сборку.",
+                    s if s.contains("PREAMBLE_ULUCH") => "Улучшенный промпт: проверь сборку.",
+                    s if s.contains("PREAMBLE_VAR") => "Исправленный вариант: проверь сборку.",
+                    s if s.contains("PREAMBLE_TXT") => "Исправленный текст: проверь сборку.",
+                    s if s.contains("PREAMBLE_KON") => "Конечно! Проверь сборку.",
+                    s if s.contains("PREAMBLE_HOR") => "Хорошо! Проверь сборку.",
+                    s if s.contains("PREAMBLE_GOT") => "Готово! Проверь сборку.",
+                    s if s.contains("PREAMBLE_SURE") => "Sure! Check the build.",
+                    s if s.contains("PREAMBLE_HEREIS") => "Here is the improved prompt: check build.",
+                    s if s.contains("PREAMBLE_HERES") => "Here's the edited message: check build.",
+                    _ => "Проверь сборку.",
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": {"content": out},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }),
+        );
+        let (gw_port, gw_server) = serve(gw_backend).await;
+        let gateway = Arc::new(rewrite::Gateway::new(gw_port, "local-fast".into(), None));
+        let f = Fixture::with_gateway(Some(gateway)).await;
+
+        // Preserving relative paths & code filenames succeeds
+        let ok_files = f
+            .request(
+                PATH,
+                json!({
+                    "mode": "enhance",
+                    "text": "KEEP_FILES фикс в src/rewrite.rs, payments/webhook.ts:84, `FloatingAssistantService.java` и (Cargo.toml)."
+                }),
+                200,
+            )
+            .await;
+        assert!(ok_files["text"].as_str().unwrap().contains("FloatingAssistantService.java"));
+
+        // Casual non-code slash ("UI/UX") and non-code domain ("recent.design") are not falsely blocked
+        f.request(
+            PATH,
+            json!({"mode": "enhance", "text": "CASUAL_SLASH проверь UI/UX на recent.design"}),
+            200,
+        )
+        .await;
+
+        // Dropping relative path, .java filename, or path:line fails with 502
+        for text in [
+            "DROP_REL_PATH фикс в src/rewrite.rs и FloatingAssistantService.java",
+            "DROP_JAVA_FILE фикс в src/rewrite.rs и FloatingAssistantService.java",
+            "DROP_LINE_PATH проверь payments/webhook.ts:84.",
+        ] {
+            assert_eq!(
+                f.call(PATH, json!({"mode": "enhance", "text": text}), 502)
+                    .await["error"],
+                "rewrite_invalid_response",
+                "expected 502 for: {text}"
+            );
+        }
+
+        // Multi-guard negation: keeping both passes; dropping or flipping either fails with 502
+        f.request(
+            PATH,
+            json!({"mode": "enhance", "text": "KEEP_BOTH_GUARDS src/rewrite.rs тесты не трогай и не пушь"}),
+            200,
+        )
+        .await;
+        for text in [
+            "DROP_PUSH_KEEP_TOUCH src/rewrite.rs тесты не трогай и не пушь",
+            "FLIP_PUSH_KEEP_TOUCH src/rewrite.rs тесты не трогай и не пушь",
+            "DROP_TOUCH_KEEP_PUSH src/rewrite.rs тесты не трогай и не пушь",
+            "DROP_COMMIT_GUARD без коммитов и не пушь",
+            "DROP_DELETE_GUARD не удаляй ветку",
+            "DROP_READONLY_GUARD только разбор модуля",
+        ] {
+            assert_eq!(
+                f.call(PATH, json!({"mode": "enhance", "text": text}), 502)
+                    .await["error"],
+                "rewrite_invalid_response",
+                "expected 502 for negation drop: {text}"
+            );
+        }
+        f.request(
+            PATH,
+            json!({"mode": "enhance", "text": "KEEP_ALL_CATEGORIES только разбор, не коммить, не пушь, не удаляй и не трогай код"}),
+            200,
+        )
+        .await;
+
+        // Expanded preambles / execution replies are all rejected with 502
+        for marker in [
+            "PREAMBLE_VOT",
+            "PREAMBLE_ULUCH",
+            "PREAMBLE_VAR",
+            "PREAMBLE_TXT",
+            "PREAMBLE_KON",
+            "PREAMBLE_HOR",
+            "PREAMBLE_GOT",
+            "PREAMBLE_SURE",
+            "PREAMBLE_HEREIS",
+            "PREAMBLE_HERES",
+        ] {
+            assert_eq!(
+                f.call(PATH, json!({"mode": "enhance", "text": marker}), 502)
+                    .await["error"],
+                "rewrite_invalid_response",
+                "expected 502 for preamble case {marker}"
+            );
+        }
+
+        gw_server.abort();
     }
 
     #[tokio::test]
