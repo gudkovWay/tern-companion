@@ -17,6 +17,7 @@ mod auth;
 mod control;
 mod gitlab;
 mod handoff;
+mod ingest;
 mod projects;
 mod rewrite;
 mod ring;
@@ -24,6 +25,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 mod voice_profile;
+mod workspace;
 
 const STT: &str = "http://127.0.0.1:7391";
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -54,6 +56,7 @@ struct Service {
     inventory: projects::Inventory,
     ring: ring::Ring,
     handoff: handoff::HandoffStore,
+    affinity: workspace::AffinityStore,
 }
 type App = Arc<Service>;
 
@@ -83,6 +86,11 @@ impl Service {
             .timeout(Duration::from_secs(40))
             .build()
             .map_err(|_| Error(503, "stt_unavailable"))?;
+        let handoff = if cfg!(test) {
+            handoff::HandoffStore::with_attachment_root(home.join(".run/tern-companion-handoff"))
+        } else {
+            handoff::HandoffStore::default()
+        };
         Ok(Arc::new(Self {
             home,
             token,
@@ -96,7 +104,8 @@ impl Service {
             system_mutations: tokio::sync::Mutex::new(()),
             inventory: projects::Inventory::default(),
             ring: ring::Ring::default(),
-            handoff: handoff::HandoffStore::default(),
+            handoff,
+            affinity: workspace::AffinityStore::default(),
         }))
     }
 }
@@ -349,8 +358,23 @@ fn router_with_enhancer(
             "/v1/handoff",
             post(handoff::create).layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route(
+            "/v1/handoff/{id}/attachments",
+            post(handoff::upload_attachment)
+                .layer(DefaultBodyLimit::max(handoff::MAX_ATTACHMENT_BYTES)),
+        )
+        .route(
+            "/v1/handoff/{id}/attachments/{idx}",
+            get(handoff::download_attachment),
+        )
         .route("/v1/handoff/pending", get(handoff::pending))
+        .route("/v1/handoff/poll", get(handoff::pending))
         .route("/v1/handoff/{id}/ack", post(handoff::ack))
+        .route("/v1/workspace/targets", get(workspace::targets))
+        .route(
+            "/v1/workspace/affinity",
+            post(workspace::set_affinity).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/v1/agent/glance",
             get(handoff::get_glance)
@@ -425,18 +449,37 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if code.is_some() {
         auth::schedule_expiry(app.clone());
     }
+    app.handoff.cleanup_stale_attachment_root();
+    {
+        let sweeper = app.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                sweeper.handoff.prune_expired(std::time::Instant::now());
+            }
+        });
+    }
     let gateway = rewrite::Gateway::from_env()?.map(Arc::new);
     let enhancer = rewrite::Enhancer::detect(&app.home).map(Arc::new);
+    let (_ingest_path, ingest_listener) = ingest::bind().await?;
+    let ingest_app = ingest::router(app.clone(), gateway.clone(), enhancer.clone());
     let http = axum::serve(listener, router_with_enhancer(app.clone(), gateway, enhancer));
+    let ingest_srv = axum::serve(ingest_listener, ingest_app);
     if control {
         let socket = control::bind(&app).await?;
         tokio::select! {
             result = http => result?,
+            result = ingest_srv => result?,
             result = control::serve(app, socket) => result?,
         }
     } else {
         println!("tern-companion listening on 127.0.0.1:7390");
-        http.await?;
+        tokio::select! {
+            result = http => result?,
+            result = ingest_srv => result?,
+        }
     }
     Ok(())
 }

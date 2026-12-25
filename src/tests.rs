@@ -2502,40 +2502,41 @@ mod handoff_api {
     use std::time::Instant;
 
     #[test]
-    fn handoff_queue_enforces_30m_ttl_and_64_item_bound() {
-        let store = handoff::HandoffStore::default();
+    fn handoff_queue_enforces_15m_ttl_and_32_item_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = handoff::HandoffStore::with_attachment_root(tmp.path().join("handoff"));
         let t0 = Instant::now();
 
-        let id0 = store
+        let created = store
             .enqueue_at(
                 handoff::CreateHandoffRequest {
                     target: handoff::Target::Desktop,
                     kind: handoff::Kind::Note,
                     title: "old".into(),
                     text: "expires".into(),
-                    url: None,
-                    prompt: None,
-                    repo: None,
                     source_device: Some("poco".into()),
+                    ..Default::default()
                 },
                 t0,
             )
             .unwrap();
+        let id0 = created.item.id;
+        assert!(!created.deduplicated);
         assert_eq!(store.pending_at(handoff::Target::Desktop, t0).len(), 1);
         assert!(
             store
-                .pending_at(handoff::Target::Desktop, t0 + Duration::from_secs(30 * 60))
+                .pending_at(handoff::Target::Desktop, t0 + Duration::from_secs(15 * 60))
                 .is_empty()
         );
         assert_eq!(
             store
-                .ack_at(&id0, t0 + Duration::from_secs(30 * 60))
+                .ack_at(&id0, t0 + Duration::from_secs(15 * 60))
                 .unwrap_err(),
             Error(404, "not_found")
         );
 
-        let t1 = t0 + Duration::from_secs(31 * 60);
-        for i in 0..70 {
+        let t1 = t0 + Duration::from_secs(16 * 60);
+        for i in 0..40 {
             store
                 .enqueue_at(
                     handoff::CreateHandoffRequest {
@@ -2543,10 +2544,7 @@ mod handoff_api {
                         kind: handoff::Kind::Recall,
                         title: format!("item-{i}"),
                         text: "body".into(),
-                        url: None,
-                        prompt: None,
-                        repo: None,
-                        source_device: None,
+                        ..Default::default()
                     },
                     t1 + Duration::from_secs(i),
                 )
@@ -2554,8 +2552,8 @@ mod handoff_api {
         }
         let pending = store.pending_at(handoff::Target::Phone, t1 + Duration::from_secs(80));
         assert_eq!(pending.len(), handoff::MAX_ITEMS);
-        assert_eq!(pending[0].title, "item-6");
-        assert_eq!(pending.last().unwrap().title, "item-69");
+        assert_eq!(pending[0].title, "item-8");
+        assert_eq!(pending.last().unwrap().title, "item-39");
     }
 
     #[tokio::test]
@@ -2720,5 +2718,730 @@ mod handoff_api {
             .await;
         assert_eq!(acked["glance"]["takeoverRequested"], false);
         assert!(acked["glance"]["nudge"].is_null());
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            handoff::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            handoff::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            handoff::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_idempotency_dedup_multimodal_fields_and_poll_compat() {
+        let f = Fixture::new().await;
+
+        let payload = json!({
+            "idempotency_key": "ayu-bundle-001",
+            "source": "ayugram",
+            "target_mode": "split",
+            "target_pane_id": "2847563317310",
+            "target_cwd": "/home/q/dev/work/psc/frontend/p2p-frontend",
+            "agent": "agy",
+            "auto_submit": false,
+            "text": "Order 184 639: 150 000 != 185 000",
+            "locked_numbers": ["184 639", "150 000"],
+            "origin": {
+                "tg_chat_id": -1001234567890i64,
+                "tg_msg_ids": [101, 102, 103],
+                "tg_link": "tg://privatepost?channel=1234567890&post=101",
+                "peer_name": "Tech Malaky",
+                "tainted": true,
+                "bundle_id": "bundle-uuid-1"
+            }
+        });
+
+        let first = f.call("/v1/handoff", payload.clone(), 200).await;
+        assert_eq!(first["deduplicated"], false);
+        assert_eq!(first["target"], "desktop");
+        assert_eq!(first["kind"], "open_and_analyze");
+        assert_eq!(first["agent"], "agy");
+        assert_eq!(first["auto_submit"], false);
+        assert_eq!(first["source"], "ayugram");
+        assert_eq!(first["target_mode"], "split");
+        assert_eq!(first["origin"]["tg_chat_id"], "-1001234567890");
+        assert_eq!(first["origin"]["tainted"], true);
+        assert_eq!(first["locked_numbers"], json!(["184 639", "150 000"]));
+        let id = first["id"].as_str().unwrap().to_owned();
+
+        // Duplicate idempotency_key returns existing HandoffItem with deduplicated=true.
+        let dup = f.call("/v1/handoff", payload.clone(), 200).await;
+        assert_eq!(dup["deduplicated"], true);
+        assert_eq!(dup["id"], id);
+
+        // Non-destructive peek on /v1/handoff/pending (no ?target=) and backwards-compat /v1/handoff/poll.
+        let p1 = f.call("/v1/handoff/pending", Value::Null, 200).await;
+        assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+        let p2 = f.call("/v1/handoff/poll", Value::Null, 200).await;
+        assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["items"][0]["id"], id);
+
+        // After ACK, replaying the same idempotency_key within 15m TTL still deduplicates without re-queuing.
+        f.call(&format!("/v1/handoff/{id}/ack"), json!({}), 200)
+            .await;
+        let after_ack = f.call("/v1/handoff/pending", Value::Null, 200).await;
+        assert!(after_ack["items"].as_array().unwrap().is_empty());
+
+        let replay = f.call("/v1/handoff", payload, 200).await;
+        assert_eq!(replay["deduplicated"], true);
+        assert_eq!(replay["id"], id);
+        let still_empty = f.call("/v1/handoff/pending", Value::Null, 200).await;
+        assert!(still_empty["items"].as_array().unwrap().is_empty());
+
+        // Reject invalid enum values for source / target_mode / agent.
+        for bad in [
+            json!({"text": "x", "source": "irc"}),
+            json!({"text": "x", "target_mode": "destroy"}),
+            json!({"text": "x", "agent": "bash"}),
+        ] {
+            assert_eq!(f.call("/v1/handoff", bad, 400).await["error"], "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_binary_attachments_bidi_strip_limit_and_ack_ttl_cleanup() {
+        let f = Fixture::new().await;
+        let created = f
+            .call(
+                "/v1/handoff",
+                json!({
+                    "source": "android",
+                    "text": "3 screenshots attached",
+                    "idempotency_key": "att-test-1"
+                }),
+                200,
+            )
+            .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        // Upload attachment with raw UTF-8 BiDi RLO + path traversal in X-Filename.
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let raw_evil_header =
+            header::HeaderValue::from_bytes("../../etc/shot\u{202E}gnp.png".as_bytes()).unwrap();
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/handoff/{id}/attachments"))
+            .header("Authorization", AUTH)
+            .header("Content-Type", "image/png")
+            .header("X-Filename", raw_evil_header)
+            .body(Body::from(png_bytes.clone()))
+            .unwrap();
+        let upload_res = f.route.clone().oneshot(upload_req).await.unwrap();
+        assert_eq!(upload_res.status(), StatusCode::CREATED);
+        let meta: Value = serde_json::from_slice(
+            &to_bytes(upload_res.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["ok"], true);
+        assert_eq!(meta["index"], 0);
+        assert_eq!(meta["mime"], "image/png");
+        assert_eq!(meta["bytes"], png_bytes.len());
+        assert_eq!(meta["sha256"], handoff::sha256_hex(&png_bytes));
+        let clean_name = meta["name"].as_str().unwrap();
+        assert!(!clean_name.contains('\u{202E}'));
+        assert!(!clean_name.contains(".."));
+        assert!(!clean_name.contains('/'));
+        assert_eq!(clean_name, "shotgnp.png");
+
+        // Percent-encoded BiDi + traversal header is also neutralized.
+        let pct_clean = handoff::sanitize_filename(
+            Some("..%2F..%2Fshot%E2%80%AEgnp.png"),
+            "image/png",
+            2,
+        );
+        assert_eq!(pct_clean, "shotgnp.png");
+
+        // Second upload with traversal-only filename falls back safely.
+        let jpg_bytes = b"\xff\xd8\xff\xe0jpegdata".to_vec();
+        let upload2 = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/handoff/{id}/attachments"))
+            .header("Authorization", AUTH)
+            .header("Content-Type", "image/jpeg")
+            .header("X-Filename", "../../../..")
+            .body(Body::from(jpg_bytes.clone()))
+            .unwrap();
+        let res2 = f.route.clone().oneshot(upload2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::CREATED);
+        let meta2: Value =
+            serde_json::from_slice(&to_bytes(res2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(meta2["index"], 1);
+        assert_eq!(meta2["name"], "attachment-1.jpg");
+
+        // Check tmpfs dir mode 0700 and file mode 0600.
+        let att_dir = f.home.path().join(".run/tern-companion-handoff").join(&id);
+        assert!(att_dir.is_dir());
+        assert_eq!(fs::metadata(&att_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(att_dir.join("0.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Pending lists attachments metadata.
+        let pending = f.call("/v1/handoff/pending", Value::Null, 200).await;
+        assert_eq!(pending["items"][0]["attachments"].as_array().unwrap().len(), 2);
+
+        // Download streams exact raw bytes + Content-Type.
+        let dl_req = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/handoff/{id}/attachments/0"))
+            .header("Authorization", AUTH)
+            .body(Body::empty())
+            .unwrap();
+        let dl_res = f.route.clone().oneshot(dl_req).await.unwrap();
+        assert_eq!(dl_res.status(), StatusCode::OK);
+        assert_eq!(dl_res.headers()[header::CONTENT_TYPE], "image/png");
+        let downloaded = to_bytes(dl_res.into_body(), 64 * 1024).await.unwrap();
+        assert_eq!(downloaded.as_ref(), png_bytes.as_slice());
+
+        // > 8 MiB upload is rejected with 413 request_too_large.
+        let oversized = vec![0u8; handoff::MAX_ATTACHMENT_BYTES + 1];
+        let over_req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/handoff/{id}/attachments"))
+            .header("Authorization", AUTH)
+            .header("Content-Type", "application/octet-stream")
+            .body(Body::from(oversized))
+            .unwrap();
+        let over_res = f.route.clone().oneshot(over_req).await.unwrap();
+        assert_eq!(over_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // ACK removes item AND deletes tmpfs attachment dir.
+        f.call(&format!("/v1/handoff/{id}/ack"), json!({}), 200)
+            .await;
+        assert!(!att_dir.exists());
+
+        let dl_after = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/handoff/{id}/attachments/0"))
+            .header("Authorization", AUTH)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(dl_after).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // TTL expiry also deletes tmpfs attachment dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = handoff::HandoffStore::with_attachment_root(tmp.path().join("ttl-test"));
+        let t0 = Instant::now();
+        let item = store
+            .enqueue_at(
+                handoff::CreateHandoffRequest {
+                    text: "expires with attachment".into(),
+                    idempotency_key: Some("ttl-key".into()),
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap()
+            .item;
+        store
+            .upload_attachment_at(&item.id, Some("image/png"), Some("a.png"), b"1234", t0)
+            .unwrap();
+        let ttl_dir = store.attachment_dir(&item.id);
+        assert!(ttl_dir.is_dir());
+        store.prune_expired(t0 + handoff::TTL);
+        assert!(!ttl_dir.exists());
+        // After 15m TTL, the same idempotency key creates a fresh item again.
+        let recreated = store
+            .enqueue_at(
+                handoff::CreateHandoffRequest {
+                    text: "fresh after ttl".into(),
+                    idempotency_key: Some("ttl-key".into()),
+                    ..Default::default()
+                },
+                t0 + handoff::TTL + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(!recreated.deduplicated);
+        assert_ne!(recreated.item.id, item.id);
+    }
+}
+
+mod decimal_digit_guard {
+    use super::*;
+
+    #[tokio::test]
+    async fn enhance_route_enforces_decimal_digit_integrity_and_falls_back_in_test_enhance() {
+        let gw_backend = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let input = body["messages"][1]["content"].as_str().unwrap_or_default();
+                let out = match input {
+                    s if s.contains("OK_THOUSAND") => {
+                        "Проверь заказ 184639 на сумму 150000 ₽."
+                    }
+                    s if s.contains("MUTATE_NUM") => {
+                        "Проверь заказ 184 639 на сумму 185 000 ₽."
+                    }
+                    s if s.contains("REORDER_NUM") => {
+                        "Проверь сумму 150 000 по заказу 184 639."
+                    }
+                    s if s.contains("DROP_NUM") => {
+                        "Проверь заказ 184 639."
+                    }
+                    _ => "ok",
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": {"content": out},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, gw_backend).await.unwrap() });
+
+        let gw = Arc::new(rewrite::Gateway::new(port, "local-fast".into(), None));
+        let f = Fixture::with_gateway(Some(gw)).await;
+
+        let ok = f
+            .request(
+                "/v1/rewrite",
+                json!({"mode": "enhance", "text": "OK_THOUSAND заказ 184 639 на сумму 150 000 ₽"}),
+                200,
+            )
+            .await;
+        assert_eq!(ok["text"], "Проверь заказ 184639 на сумму 150000 ₽.");
+
+        for bad in [
+            "MUTATE_NUM заказ 184 639 на сумму 150 000 ₽",
+            "REORDER_NUM заказ 184 639 на сумму 150 000 ₽",
+            "DROP_NUM заказ 184 639 на сумму 150 000 ₽",
+        ] {
+            assert_eq!(
+                f.call("/v1/rewrite", json!({"mode": "enhance", "text": bad}), 502)
+                    .await["error"],
+                "rewrite_invalid_response"
+            );
+        }
+
+        // /v1/voice/test falls back cleanly to deterministicFix with guardrailError set.
+        let fallback = f
+            .request(
+                "/v1/voice/test",
+                json!({
+                    "text": "MUTATE_NUM заказ 184 639 на сумму 150 000 ₽",
+                    "skipLlm": false
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(fallback["ok"], false);
+        assert_eq!(fallback["guardrailError"], "rewrite_invalid_response");
+        assert!(fallback["enhanced"].as_str().unwrap().contains("150 000"));
+
+        server.abort();
+    }
+}
+
+mod workspace_api {
+    use super::*;
+
+    #[test]
+    fn fish_history_cd_parser_rejects_shell_injection_and_worktrees() {
+        let home = tempfile::tempdir().unwrap();
+        let good_rel = home.path().join("dev/alpha");
+        let good_abs = home.path().join("dev/beta");
+        let worktree = home.path().join("dev/alpha/.worktrees/feat-x");
+        let dot_git = home.path().join("dev/alpha/.git/hooks");
+        let dot_ssh = home.path().join(".ssh");
+        fs::create_dir_all(&good_rel).unwrap();
+        fs::create_dir_all(&good_abs).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&dot_git).unwrap();
+        fs::create_dir_all(&dot_ssh).unwrap();
+
+        let history = format!(
+            "- cmd: cd dev/alpha\n  when: 1700000100\n\
+             - cmd: cd {abs}\n  when: 1700000200\n\
+             - cmd: cd $(whoami)\n  when: 1700000900\n\
+             - cmd: cd $HOME/dev/alpha\n  when: 1700000901\n\
+             - cmd: cd `id`\n  when: 1700000902\n\
+             - cmd: cd dev/alpha; rm -rf /\n  when: 1700000903\n\
+             - cmd: cd dev/alpha | cat\n  when: 1700000904\n\
+             - cmd: cd dev/alpha && echo hi\n  when: 1700000905\n\
+             - cmd: cd dev/*\n  when: 1700000906\n\
+             - cmd: cd dev/alph?\n  when: 1700000907\n\
+             - cmd: cd dev/alpha/.worktrees/feat-x\n  when: 1700000908\n\
+             - cmd: cd dev/alpha/.git/hooks\n  when: 1700000909\n\
+             - cmd: cd ~/.ssh\n  when: 1700000910\n\
+             - cmd: cd dev/does-not-exist\n  when: 1700000911\n\
+             - cmd: cd -\n  when: 1700000912\n\
+             - cmd: cd ..\n  when: 1700000913\n",
+            abs = good_abs.display()
+        );
+        let parsed = workspace::parse_fish_history_dirs(home.path(), &history);
+        let canon_rel = fs::canonicalize(&good_rel).unwrap();
+        let canon_abs = fs::canonicalize(&good_abs).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains_key(&canon_rel));
+        assert!(parsed.contains_key(&canon_abs));
+
+        // Direct command checks for every forbidden token.
+        for evil in [
+            "cd $(pwd)",
+            "cd $HOME",
+            "cd `pwd`",
+            "cd dev/alpha;ls",
+            "cd dev/alpha|wc",
+            "cd dev/alpha&",
+            "cd dev/*",
+            "cd dev/a?",
+            "cd dev/alpha/.worktrees/feat-x",
+            "cd dev/alpha\\nrm",
+        ] {
+            assert!(
+                workspace::parse_fish_cd_cmd(home.path(), evil).is_none(),
+                "expected rejection for: {evil}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_tern_inspect_json_with_splits_and_agent_kind() {
+        let sample = br#"{
+          "sessions": [{
+            "id": 1,
+            "name": "Default",
+            "tabs": [
+              {
+                "id": 100,
+                "blocks": [
+                  {"id": 1001, "title": "Left", "cwd": "/home/q", "program": "/bin/fish", "args": ["-l"], "exited": null},
+                  {"id": 1002, "title": "Right", "cwd": "/home/q", "program": "omp", "args": [], "exited": null},
+                  {"id": 1003, "title": "Dead", "cwd": "/home/q", "program": "/bin/fish", "args": [], "exited": 0}
+                ]
+              }
+            ]
+          }],
+          "panes": [
+            {"pane": 1001, "cwd": "/home/q", "title": "Ayugrama Fork", "working": true, "agent_kind": "agy"},
+            {"pane": 1002, "cwd": "/home/q", "title": "OMP Run", "working": false, "omp_session_file": "/tmp/omp.jsonl"}
+          ]
+        }"#;
+        let tabs = workspace::parse_tern_inspect(sample);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].tab_id, "100");
+        assert_eq!(tabs[0].pane_id, "1001");
+        assert_eq!(tabs[0].split_count, 2);
+        assert!(tabs[0].working);
+        assert!(tabs[0].is_agent);
+        assert_eq!(tabs[0].agent_kind.as_deref(), Some("agy"));
+
+        assert_eq!(tabs[1].pane_id, "1002");
+        assert_eq!(tabs[1].split_count, 2);
+        assert!(!tabs[1].working);
+        assert!(tabs[1].is_agent);
+        assert_eq!(tabs[1].agent_kind.as_deref(), Some("omp"));
+
+        assert!(workspace::parse_tern_inspect(b"not-json").is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_targets_pins_home_first_merges_mru_catalog_and_persists_affinity() {
+        let f = Fixture::new().await;
+        let fish_dir = f.home.path().join(".local/share/fish");
+        fs::create_dir_all(&fish_dir).unwrap();
+        let mru_dir = f.home.path().join("dev/recent-dir");
+        let repo_dir = f.home.path().join("dev/qol/workflow/my-tool");
+        let wt_dir = repo_dir.join(".worktrees/feat-branch");
+        fs::create_dir_all(&mru_dir).unwrap();
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+
+        // Install a mock `tern` binary at `$HOME/.local/opt/tern-fork/tern` to verify
+        // real subprocess invocation + secret env stripping + open_tabs parsing.
+        let tern_dir = f.home.path().join(".local/opt/tern-fork");
+        fs::create_dir_all(&tern_dir).unwrap();
+        let mock_tern = tern_dir.join("tern");
+        fs::write(
+            &mock_tern,
+            r#"#!/bin/sh
+if [ -n "$TERN_COMPANION_TOKEN" ]; then exit 99; fi
+printf '%s\n' '{"sessions":[{"id":1,"name":"Default","tabs":[{"id":77,"blocks":[{"id":801,"title":"Ayu","cwd":"/home/q","program":"/bin/fish","args":["-l"],"exited":null},{"id":802,"title":"P2P","cwd":"/home/q/dev/work/psc/frontend/p2p-frontend","program":"/bin/fish","args":["-l"],"exited":null}]}]}],"panes":[{"pane":801,"cwd":"/home/q","title":"Ayu","working":true,"agent_kind":"agy"},{"pane":802,"cwd":"/home/q/dev/work/psc/frontend/p2p-frontend","title":"P2P","working":false,"agent_kind":"agy"}]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_tern, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            fish_dir.join("fish_history"),
+            format!(
+                "- cmd: cd dev/recent-dir\n  when: 1790000001\n\
+                 - cmd: cd dev/qol/workflow/my-tool/.worktrees/feat-branch\n  when: 1790000099\n\
+                 - cmd: cd $(evil)\n  when: 1790000100\n"
+            ),
+        )
+        .unwrap();
+
+        // Set chat affinity via POST /v1/workspace/affinity.
+        let set = f
+            .call(
+                "/v1/workspace/affinity",
+                json!({
+                    "tg_chat_id": "-100998877",
+                    "cwd": "~/dev/qol/workflow/my-tool"
+                }),
+                200,
+            )
+            .await;
+        assert_eq!(set["tg_chat_id"], "-100998877");
+        let expected_cwd = repo_dir.display().to_string();
+        assert_eq!(set["cwd"], expected_cwd);
+
+        let affinity_path = f
+            .home
+            .path()
+            .join(".local/state/tern-companion/chat_affinity.json");
+        assert_eq!(
+            fs::metadata(&affinity_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let res = f.call("/v1/workspace/targets", Value::Null, 200).await;
+        let open_tabs = res["open_tabs"].as_array().unwrap();
+        assert_eq!(open_tabs.len(), 2);
+        assert_eq!(open_tabs[0]["tab_id"], "77");
+        assert_eq!(open_tabs[0]["pane_id"], "801");
+        assert_eq!(open_tabs[0]["working"], true);
+        assert_eq!(open_tabs[0]["is_agent"], true);
+        assert_eq!(open_tabs[0]["agent_kind"], "agy");
+        assert_eq!(open_tabs[0]["split_count"], 2);
+        assert_eq!(open_tabs[1]["pane_id"], "802");
+        assert_eq!(open_tabs[1]["working"], false);
+
+        let dirs = res["quick_dirs"].as_array().unwrap();
+        assert!(!dirs.is_empty());
+        assert_eq!(dirs[0]["label"], "~");
+        assert_eq!(dirs[0]["kind"], "home");
+        assert_eq!(dirs[0]["mru_score"], 100);
+        assert_eq!(dirs[0]["path"], f.home.path().display().to_string());
+
+        // Contains both Fish MRU dir and discovered catalog repo, zero .worktrees.
+        let paths: Vec<&str> = dirs
+            .iter()
+            .filter_map(|d| d["path"].as_str())
+            .collect();
+        assert!(paths.iter().any(|p| p.ends_with("/dev/recent-dir")));
+        assert!(paths.iter().any(|p| p.ends_with("/dev/qol/workflow/my-tool")));
+        assert!(!paths.iter().any(|p| p.contains(".worktrees")));
+        assert_eq!(res["chat_affinity"]["-100998877"], expected_cwd);
+
+        // Verify work-repos.yaml GitLab allowlist is completely untouched (`other` still blocked).
+        assert_eq!(
+            f.call("/v1/gitlab/mrs/other/1/diff", Value::Null, 403).await["error"],
+            "repo_not_allowlisted"
+        );
+    }
+}
+
+mod ingest_socket_api {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    async fn unix_http_request(
+        sock: &std::path::Path,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        let mut raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw.push_str("\r\n");
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).await.unwrap();
+        }
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("valid HTTP response");
+        let head = std::str::from_utf8(&buf[..split]).unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, buf[split + 4..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn ingest_socket_enforces_0600_stale_unlink_peercred_and_least_privilege_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/agents");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("work-repos.yaml"), REGISTRY).unwrap();
+        let app = Service::new(
+            home.path().into(),
+            "private-master-secret".into(),
+            auth::Pairing::new(None, None).unwrap(),
+            Arc::new(Mock::default()),
+            Arc::new(MockSystem::default()),
+        )
+        .unwrap();
+
+        let run_dir = home.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = run_dir.join("tern-companion-ingest.sock");
+
+        // Pre-create a stale (unconnected) socket file to verify unlink-on-startup.
+        {
+            let _stale = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        }
+        assert!(sock_path.exists());
+
+        let uid = ingest::current_uid().unwrap();
+        let listener = ingest::bind_at(&sock_path, uid).await.unwrap();
+        assert_eq!(
+            fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let router = ingest::router(app.clone(), None, None);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        // 1. Least-privilege allowed routes work WITHOUT Bearer token.
+        let (st, body) = unix_http_request(&sock_path, "GET", "/v1/health", &[], b"").await;
+        assert_eq!(st, 200);
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["ok"], true);
+
+        let (st, body) =
+            unix_http_request(&sock_path, "GET", "/v1/workspace/targets", &[], b"").await;
+        assert_eq!(st, 200);
+        let targets: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(targets["quick_dirs"][0]["label"], "~");
+
+        let handoff_body = serde_json::to_vec(&json!({
+            "idempotency_key": "sock-ingest-1",
+            "source": "ayugram",
+            "text": "Ingest socket handoff"
+        }))
+        .unwrap();
+        let (st, body) = unix_http_request(
+            &sock_path,
+            "POST",
+            "/v1/handoff",
+            &[("Content-Type", "application/json")],
+            &handoff_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        let (st, body) = unix_http_request(
+            &sock_path,
+            "POST",
+            &format!("/v1/handoff/{id}/attachments"),
+            &[("Content-Type", "image/png"), ("X-Filename", "shot.png")],
+            b"\x89PNG\r\n\x1a\nraw",
+        )
+        .await;
+        assert_eq!(st, 201);
+        let att: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(att["index"], 0);
+
+        let ring_body = serde_json::to_vec(&json!({
+            "slot": "left",
+            "source": "ayugram",
+            "title": "Tech Malaky",
+            "text": "Order 184 639"
+        }))
+        .unwrap();
+        let (st, _) = unix_http_request(
+            &sock_path,
+            "POST",
+            "/v1/ring/push",
+            &[("Content-Type", "application/json")],
+            &ring_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // 2. Origin header rejected with 403.
+        let (st, _) = unix_http_request(
+            &sock_path,
+            "GET",
+            "/v1/health",
+            &[("Origin", "https://evil.example")],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // 3. Privileged / read-back routes MUST return 404 on ingest socket!
+        for (method, path) in [
+            ("GET", "/v1/gitlab/mrs"),
+            ("POST", "/v1/gitlab/mrs/demo/42/merge"),
+            ("GET", "/v1/system/stats"),
+            ("POST", "/v1/system/shutdown"),
+            ("GET", "/v1/voice/profile"),
+            ("GET", "/v1/handoff/pending"),
+            ("GET", &format!("/v1/handoff/{id}/attachments/0")),
+            ("POST", &format!("/v1/handoff/{id}/ack")),
+            ("GET", "/v1/ring/recent"),
+            ("GET", "/v1/projects"),
+        ] {
+            let (st, _) = unix_http_request(&sock_path, method, path, &[], b"").await;
+            assert_eq!(st, 404, "expected 404 on ingest socket for {method} {path}");
+        }
+        server.abort();
+
+        // 4. SO_PEERCRED UID mismatch drops connection before HTTP parsing (zero bytes read).
+        let foreign_sock = run_dir.join("foreign-uid.sock");
+        let foreign_listener = ingest::bind_at(&foreign_sock, uid.wrapping_add(1))
+            .await
+            .unwrap();
+        let foreign_router = ingest::router(app, None, None);
+        let foreign_server =
+            tokio::spawn(async move { axum::serve(foreign_listener, foreign_router).await.unwrap() });
+
+        let mut stream = UnixStream::connect(&foreign_sock).await.unwrap();
+        let _ = stream
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut resp = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("peercred reject should close promptly");
+        match read_res {
+            Ok(n) => assert_eq!(n, 0, "mismatched UID must receive zero HTTP bytes"),
+            Err(_) => {} // ConnectionReset / BrokenPipe is also expected on immediate drop
+        }
+        foreign_server.abort();
     }
 }
