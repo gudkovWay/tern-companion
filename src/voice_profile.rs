@@ -1251,6 +1251,7 @@ pub async fn test_enhance(
                     return Err(e);
                 }
             }
+            Err(e) if e.0 == 502 => (det_fixed.clone(), "gateway", Some(e.1)),
             Err(e) => return Err(e),
         }
     } else if let Some(enh) = enhancer {

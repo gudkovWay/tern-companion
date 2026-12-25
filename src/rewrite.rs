@@ -581,6 +581,7 @@ fn validate_output(input: &str, raw_output: &str, strict_constraints: bool) -> R
         }
     } else {
         if !enhance_tokens_preserved(input, output)
+            || !verify_decimal_digit_integrity(input, output)
             || !negation_polarity_preserved(input, output)
             || looks_like_execution_reply(output)
         {
@@ -745,6 +746,60 @@ fn enhance_tokens_preserved(input: &str, output: &str) -> bool {
         }
     }
     true
+}
+
+fn is_thousand_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{00A0}' | '\u{202F}' | '\u{2009}')
+}
+
+fn extract_normalized_digit_groups(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut groups = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut group: String = chars[start..i].iter().collect();
+
+        // Normalize Russian thousand-separating spaces ("185 000" == "185000",
+        // "1 250 000" == "1250000", "184\u{00A0}639" == "184639") only for
+        // standalone numeric literals whose leading group has 1..=3 digits and
+        // does not start with '0'.
+        let prev_is_ident = start > 0 && (chars[start - 1].is_alphabetic() || chars[start - 1] == '_');
+        if !prev_is_ident && group.len() <= 3 && !group.starts_with('0') {
+            while i + 3 < len
+                && is_thousand_space(chars[i])
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3].is_ascii_digit()
+                && (i + 4 == len || !chars[i + 4].is_ascii_digit())
+            {
+                group.push(chars[i + 1]);
+                group.push(chars[i + 2]);
+                group.push(chars[i + 3]);
+                i += 4;
+            }
+        }
+
+        groups.push(group);
+    }
+
+    groups
+}
+
+/// Ensures an LLM rewrite does not mutate, drop, reorder, or hallucinate
+/// numeric literals, while treating Russian thousand-separating spaces
+/// (`185 000`, `185\u{00A0}000`) as equivalent to compact digits (`185000`).
+pub fn verify_decimal_digit_integrity(source: &str, rewritten: &str) -> bool {
+    extract_normalized_digit_groups(source) == extract_normalized_digit_groups(rewritten)
 }
 
 fn clause_has_negated_stem(clause: &str, stems: &[&str]) -> bool {
@@ -1070,4 +1125,34 @@ fn constraints(text: &str) -> impl Iterator<Item = &str> {
                 n.len() == word.len() && word.chars().flat_map(char::to_lowercase).eq(n.chars())
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_decimal_digit_integrity_normalizes_thousand_spaces_and_rejects_drift() {
+        assert!(verify_decimal_digit_integrity(
+            "Заказ 184 639 на сумму 185 000 ₽",
+            "Проверь заказ 184639 на сумму 185000 ₽."
+        ));
+        assert!(verify_decimal_digit_integrity(
+            "Сумма 185\u{00A0}000 и 1\u{202F}250\u{202F}000 руб.",
+            "Сумма 185000 и 1250000 руб."
+        ));
+        assert!(verify_decimal_digit_integrity(
+            "Апелляция #691: 150 000.50 UZS",
+            "Апелляция #691: 150000,50 UZS"
+        ));
+        assert!(!verify_decimal_digit_integrity("Сумма 185 000 ₽", "Сумма 185 001 ₽"));
+        assert!(!verify_decimal_digit_integrity("Сумма 150 000 ₽", "Сумма 185 000 ₽"));
+        assert!(!verify_decimal_digit_integrity("Заказ 184 639 на 150 000 ₽", "Заказ 184 639"));
+        assert!(!verify_decimal_digit_integrity("184 639 и 150 000", "150 000 и 184 639"));
+        assert!(!verify_decimal_digit_integrity("Проверь 150 000", "1. Проверь 150 000"));
+        assert!(!verify_decimal_digit_integrity("12 34", "1234"));
+        assert!(!verify_decimal_digit_integrity("2026 500", "2026500"));
+        assert!(!verify_decimal_digit_integrity("01 234", "01234"));
+        assert!(!verify_decimal_digit_integrity("v1 200", "v1200"));
+    }
 }
