@@ -392,6 +392,10 @@ fn router_with_enhancer(
             post(auth::claim).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/v1/auth/challenge", post(auth::issue))
+        .route(
+            "/v1/auth/verify-device",
+            post(auth::verify_device).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/gitlab/mrs", get(gitlab::mrs))
         .route("/v1/gitlab/mrs/{repo}/{iid}/diff", get(gitlab::diff))
         .route("/v1/gitlab/push-mr", post(gitlab::push))

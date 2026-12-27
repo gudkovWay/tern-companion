@@ -2130,6 +2130,63 @@ mod system_api {
     }
 
     #[tokio::test]
+    async fn device_check_requires_the_enrolled_key_and_cannot_authorize_power() {
+        let f = Fixture::new().await;
+        let url = "/v1/auth/verify-device";
+        let check = f.signed("device_check", "phone", ZERO_SHA).await;
+        let unauth = Request::post(url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(check.to_string()))
+            .unwrap();
+        assert_eq!(
+            f.route.clone().oneshot(unauth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            f.call(url, check.clone(), 200).await,
+            json!({"ok":true,"deviceId":"phone"})
+        );
+        assert_eq!(
+            f.call(url, check, 409).await["error"],
+            "challenge_not_found_or_replayed"
+        );
+
+        // A phone with a new local key can still pass a local fingerprint
+        // prompt. It must not pass the host check until explicitly re-paired.
+        let mut stale = f.signed("device_check", "phone", ZERO_SHA).await;
+        let payload = format!(
+            "{}|device_check|phone|{ZERO_SHA}",
+            stale["nonce"].as_str().unwrap()
+        );
+        let other = SigningKey::from_slice(&[42; 32]).unwrap();
+        let sig: Signature = other.sign(payload.as_bytes());
+        stale["signatureDerB64"] = json!(STANDARD.encode(sig.to_der().as_bytes()));
+        assert_eq!(f.call(url, stale, 401).await["error"], "invalid_signature");
+
+        let wrong_device = f.signed("device_check", "other", ZERO_SHA).await;
+        assert_eq!(
+            f.call(url, wrong_device, 403).await["error"],
+            "challenge_binding_mismatch"
+        );
+        for action in ["poweroff", "reboot"] {
+            let power = f
+                .signed(&format!("system_{action}"), "phone", ZERO_SHA)
+                .await;
+            assert_eq!(
+                f.call(url, power, 403).await["error"],
+                "challenge_binding_mismatch"
+            );
+            let mut probe = f.signed("device_check", "owl", ZERO_SHA).await;
+            probe["action"] = json!(action);
+            assert_eq!(
+                f.call("/v1/system/shutdown", probe, 403).await["error"],
+                "challenge_binding_mismatch"
+            );
+        }
+        assert!(f.system.power_actions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn shutdown_enforces_strict_p256_binding_and_never_loosens_gitlab() {
         let f = Fixture::new().await;
         let url = "/v1/system/shutdown";

@@ -239,6 +239,7 @@ impl Devices {
                 | "gitlab:create_tag"
                 | "gitlab:play_job"
                 | "gitlab:push_mr"
+                | "device_check"
                 | "system_poweroff"
                 | "system_reboot"
         ) {
@@ -372,6 +373,14 @@ pub async fn issue(State(app): State<App>, Json(binding): Json<Binding>) -> Repl
         crate::gitlab::preflight(&app, &binding.target_id, &binding.expected_head_sha).await?;
     }
     app.devices.challenge(binding, Instant::now())
+}
+
+/// Verify the enrolled key without authorizing any host action. The device
+/// itself is the target and a power or GitLab challenge cannot be used here.
+pub async fn verify_device(State(app): State<App>, Json(signed): Json<Signed>) -> Reply {
+    app.devices
+        .verify(&signed, "device_check", &signed.device_id)?;
+    Ok(Json(json!({"ok": true, "deviceId": signed.device_id})))
 }
 
 #[cfg(test)]
