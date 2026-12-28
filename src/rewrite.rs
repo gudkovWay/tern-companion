@@ -426,17 +426,31 @@ impl Gateway {
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(failure)? {
             if bytes.len() + chunk.len() > 64 * 1024 {
+                eprintln!("rewrite rejected: route=gateway reason=response_too_large");
                 return Err(INVALID);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            eprintln!("rewrite rejected: route=gateway reason=invalid_json");
+            INVALID
+        })?;
         let choice = &body["choices"][0];
-        let output = choice["message"]["content"].as_str().ok_or(INVALID)?;
+        let output = choice["message"]["content"].as_str().ok_or_else(|| {
+            eprintln!("rewrite rejected: route=gateway reason=missing_content");
+            INVALID
+        })?;
         if choice["finish_reason"] != "stop" {
+            eprintln!(
+                "rewrite rejected: route=gateway reason=finish_reason value={:?}",
+                choice["finish_reason"].as_str()
+            );
             return Err(INVALID);
         }
-        validate_output(text, output, strict_constraints)
+        validate_output(text, output, strict_constraints).map_err(|reason| {
+            log_rejection("gateway", reason, text, output);
+            INVALID
+        })
     }
 }
 
@@ -546,9 +560,75 @@ impl Enhancer {
             );
             return Err(Error(503, "rewrite_unavailable"));
         }
-        let raw = String::from_utf8(output.stdout).map_err(|_| INVALID)?;
-        validate_output(text, &raw, false)
+        let raw = String::from_utf8(output.stdout).map_err(|_| {
+            eprintln!("rewrite rejected: route=omp reason=invalid_utf8");
+            INVALID
+        })?;
+        validate_output(text, &raw, false).map_err(|reason| {
+            log_rejection("omp", reason, text, &raw);
+            INVALID
+        })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    EmptyOutput,
+    OutputTooLarge,
+    ControlChars,
+    ReasoningTagLeak,
+    StrictConstraintsMismatch,
+    TokenDropped,
+    DecimalDigitMismatch,
+    NegationPolarityLost,
+    ExecutionReplyPrefix,
+}
+
+impl RejectReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyOutput => "empty_output",
+            Self::OutputTooLarge => "output_too_large",
+            Self::ControlChars => "control_chars",
+            Self::ReasoningTagLeak => "reasoning_tag_leak",
+            Self::StrictConstraintsMismatch => "strict_constraints_mismatch",
+            Self::TokenDropped => "token_dropped",
+            Self::DecimalDigitMismatch => "decimal_digit_mismatch",
+            Self::NegationPolarityLost => "negation_polarity_lost",
+            Self::ExecutionReplyPrefix => "execution_reply_prefix",
+        }
+    }
+}
+
+fn log_rejection(route: &str, reason: RejectReason, input: &str, raw_output: &str) {
+    let in_chars = input.chars().count();
+    let out_chars = raw_output.chars().count();
+    if reason == RejectReason::DecimalDigitMismatch {
+        let cleaned = strip_outer_fence(strip_leading_think_blocks(raw_output));
+        let in_groups = extract_normalized_digit_groups(input).len();
+        let out_groups = extract_normalized_digit_groups(cleaned).len();
+        eprintln!(
+            "rewrite rejected: route={route} reason={} in_chars={in_chars} out_chars={out_chars} in_groups={in_groups} out_groups={out_groups}",
+            reason.as_str()
+        );
+    } else {
+        eprintln!(
+            "rewrite rejected: route={route} reason={} in_chars={in_chars} out_chars={out_chars}",
+            reason.as_str()
+        );
+    }
+}
+
+fn strip_leading_think_blocks(text: &str) -> &str {
+    let mut cur = text.trim_start();
+    while let Some(rest) = cur.strip_prefix("<think>") {
+        let Some(end) = rest.find("</think>") else {
+            // Leave unclosed <think> intact so validation rejects it.
+            return cur;
+        };
+        cur = rest[end + "</think>".len()..].trim_start();
+    }
+    cur
 }
 
 fn strip_outer_fence(text: &str) -> &str {
@@ -556,36 +636,51 @@ fn strip_outer_fence(text: &str) -> &str {
     if let Some(rest) = trimmed.strip_prefix("```")
         && let Some(nl) = rest.find('\n')
         && let Some(inner) = rest[nl + 1..].strip_suffix("```")
+        && !inner.contains("```")
     {
         return inner.trim();
     }
     trimmed
 }
 
-fn validate_output(input: &str, raw_output: &str, strict_constraints: bool) -> Result<String> {
+pub fn validate_output(
+    input: &str,
+    raw_output: &str,
+    strict_constraints: bool,
+) -> std::result::Result<String, RejectReason> {
     let output = if strict_constraints {
         raw_output
     } else {
-        strip_outer_fence(raw_output)
+        strip_outer_fence(strip_leading_think_blocks(raw_output))
     };
-    if output.trim().is_empty()
-        || output.len() > MAX_TEXT
-        || output.contains(['\0', '\u{1b}'])
-        || output.contains("<think>")
-    {
-        return Err(INVALID);
+    if output.trim().is_empty() {
+        return Err(RejectReason::EmptyOutput);
+    }
+    if output.len() > MAX_TEXT {
+        return Err(RejectReason::OutputTooLarge);
+    }
+    if output.contains(['\0', '\u{1b}']) {
+        return Err(RejectReason::ControlChars);
+    }
+    if output.contains("<think>") || output.contains("</think>") {
+        return Err(RejectReason::ReasoningTagLeak);
     }
     if strict_constraints {
         if !constraints(input).eq(constraints(output)) {
-            return Err(INVALID);
+            return Err(RejectReason::StrictConstraintsMismatch);
         }
     } else {
-        if !enhance_tokens_preserved(input, output)
-            || !verify_decimal_digit_integrity(input, output)
-            || !negation_polarity_preserved(input, output)
-            || looks_like_execution_reply(output)
-        {
-            return Err(INVALID);
+        if !enhance_tokens_preserved(input, output) {
+            return Err(RejectReason::TokenDropped);
+        }
+        if !verify_decimal_digit_integrity(input, output) {
+            return Err(RejectReason::DecimalDigitMismatch);
+        }
+        if !negation_polarity_preserved(input, output) {
+            return Err(RejectReason::NegationPolarityLost);
+        }
+        if looks_like_execution_reply(input, output) {
+            return Err(RejectReason::ExecutionReplyPrefix);
         }
     }
     Ok(output.to_owned())
@@ -691,8 +786,8 @@ fn is_rel_code_path(clean: &str) -> bool {
 
 fn trim_token_punct(token: &str) -> &str {
     let trimmed = token
-        .trim_start_matches(['(', '[', '{', '"', '\'', '`'])
-        .trim_end_matches([')', ']', '}', '"', '\'', '`', ',', '.', ';', '!', '?']);
+        .trim_start_matches(['(', '[', '{', '"', '\'', '`', '«'])
+        .trim_end_matches([')', ']', '}', '"', '\'', '`', '»', ',', '.', ';', '!', '?']);
     trimmed.strip_suffix(':').unwrap_or(trimmed)
 }
 
@@ -752,10 +847,194 @@ fn is_thousand_space(c: char) -> bool {
     matches!(c, ' ' | '\u{00A0}' | '\u{202F}' | '\u{2009}')
 }
 
-fn extract_normalized_digit_groups(text: &str) -> Vec<String> {
+fn line_indent_cols(line: &str) -> (usize, usize) {
+    let mut cols = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4,
+            _ => return (cols, idx),
+        }
+    }
+    (cols, line.len())
+}
+
+fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    rest.is_empty() || rest.starts_with([' ', '\t'])
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(first) = trimmed.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        if b == first {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// Parses a Markdown ordered-list marker at the start of a line:
+/// optional horizontal indent + positive integer without leading zero + `.` or `)`
+/// + at least one horizontal space/tab + non-empty item text.
+fn parse_ordered_list_marker(line: &str) -> Option<(usize, u8, u32, usize)> {
+    let (indent_cols, start) = line_indent_cols(line);
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start || bytes[start] == b'0' {
+        return None;
+    }
+    let num: u32 = line[start..i].parse().ok()?;
+    if num == 0 || i >= bytes.len() {
+        return None;
+    }
+    let delim = bytes[i];
+    if !matches!(delim, b'.' | b')') {
+        return None;
+    }
+    i += 1;
+    let ws_start = i;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == ws_start || line[i..].trim().is_empty() {
+        return None;
+    }
+    Some((indent_cols, delim, num, i))
+}
+
+struct OpenListRun {
+    indent: usize,
+    delim: u8,
+    last_num: u32,
+    saw_blank: bool,
+    items: Vec<(usize, usize)>,
+}
+
+fn commit_run(run: OpenListRun, marker_ends: &mut [usize]) {
+    if run.items.len() >= 2 {
+        for (line_idx, end_byte) in run.items {
+            marker_ends[line_idx] = end_byte;
+        }
+    }
+}
+
+/// Identifies byte end offsets of genuine sequential Markdown ordered-list markers
+/// (`1. ...`, `2. ...`, ... or `1) ...`, `2) ...`, ... with >= 2 consecutive items
+/// starting at 1 and matching delimiter/indent) outside fenced code blocks.
+fn sequential_list_marker_ends(lines: &[&str]) -> Vec<usize> {
+    let mut marker_ends = vec![0usize; lines.len()];
+    let mut open_runs: Vec<OpenListRun> = Vec::new();
+    let mut fence: Option<&'static str> = None;
+
+    let close_all = |runs: &mut Vec<OpenListRun>, ends: &mut [usize]| {
+        for run in runs.drain(..) {
+            commit_run(run, ends);
+        }
+    };
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(delim) = fence {
+            if trimmed.starts_with(delim) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(delim) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+            let (fence_indent, _) = line_indent_cols(line);
+            let mut idx = open_runs.len();
+            while idx > 0 {
+                idx -= 1;
+                if open_runs[idx].indent >= fence_indent {
+                    let run = open_runs.remove(idx);
+                    commit_run(run, &mut marker_ends);
+                }
+            }
+            fence = Some(delim);
+            continue;
+        }
+        if trimmed.is_empty() {
+            for run in &mut open_runs {
+                run.saw_blank = true;
+            }
+            continue;
+        }
+        if is_atx_heading(trimmed) || is_thematic_break(trimmed) {
+            close_all(&mut open_runs, &mut marker_ends);
+            continue;
+        }
+        if let Some((indent, delim, num, end_byte)) = parse_ordered_list_marker(line) {
+            let mut idx = open_runs.len();
+            while idx > 0 {
+                idx -= 1;
+                if open_runs[idx].indent > indent {
+                    let run = open_runs.remove(idx);
+                    commit_run(run, &mut marker_ends);
+                }
+            }
+            if let Some(pos) = open_runs.iter().position(|r| r.indent == indent) {
+                if open_runs[pos].delim == delim && num == open_runs[pos].last_num + 1 {
+                    open_runs[pos].last_num = num;
+                    open_runs[pos].saw_blank = false;
+                    open_runs[pos].items.push((line_idx, end_byte));
+                } else {
+                    let run = open_runs.remove(pos);
+                    commit_run(run, &mut marker_ends);
+                    if num == 1 {
+                        open_runs.push(OpenListRun {
+                            indent,
+                            delim,
+                            last_num: 1,
+                            saw_blank: false,
+                            items: vec![(line_idx, end_byte)],
+                        });
+                    }
+                }
+            } else if num == 1 {
+                open_runs.push(OpenListRun {
+                    indent,
+                    delim,
+                    last_num: 1,
+                    saw_blank: false,
+                    items: vec![(line_idx, end_byte)],
+                });
+            }
+            continue;
+        }
+
+        let (line_indent, _) = line_indent_cols(line);
+        let mut idx = open_runs.len();
+        while idx > 0 {
+            idx -= 1;
+            let should_close = open_runs[idx].indent > line_indent
+                || (open_runs[idx].indent == line_indent && open_runs[idx].saw_blank);
+            if should_close {
+                let run = open_runs.remove(idx);
+                commit_run(run, &mut marker_ends);
+            }
+        }
+    }
+
+    close_all(&mut open_runs, &mut marker_ends);
+    marker_ends
+}
+
+fn extract_normalized_digit_groups_from_slice(text: &str, groups: &mut Vec<String>) {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
-    let mut groups = Vec::new();
     let mut i = 0;
 
     while i < len {
@@ -791,13 +1070,23 @@ fn extract_normalized_digit_groups(text: &str) -> Vec<String> {
 
         groups.push(group);
     }
+}
 
+fn extract_normalized_digit_groups(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let marker_ends = sequential_list_marker_ends(&lines);
+    let mut groups = Vec::new();
+    for (line, &start_byte) in lines.iter().zip(&marker_ends) {
+        extract_normalized_digit_groups_from_slice(&line[start_byte..], &mut groups);
+    }
     groups
 }
 
 /// Ensures an LLM rewrite does not mutate, drop, reorder, or hallucinate
 /// numeric literals, while treating Russian thousand-separating spaces
-/// (`185 000`, `185\u{00A0}000`) as equivalent to compact digits (`185000`).
+/// (`185 000`, `185\u{00A0}000`) as equivalent to compact digits (`185000`)
+/// and ignoring genuine sequential Markdown ordered-list markers
+/// (`1. ...`, `2. ...`, ... or `1) ...`, `2) ...`, ... with >= 2 items).
 pub fn verify_decimal_digit_integrity(source: &str, rewritten: &str) -> bool {
     extract_normalized_digit_groups(source) == extract_normalized_digit_groups(rewritten)
 }
@@ -1024,7 +1313,9 @@ fn negation_polarity_preserved(input: &str, output: &str) -> bool {
         matched_category = true;
         const READONLY_OUT: &[&str] = &[
             "только разбор",
+            "только разбер",
             "только анализ",
+            "только проанализ",
             "только провер",
             "только просмотр",
             "только оцен",
@@ -1070,8 +1361,9 @@ fn negation_polarity_preserved(input: &str, output: &str) -> bool {
     MARKERS.iter().any(|m| lower_out.contains(m))
 }
 
-fn looks_like_execution_reply(output: &str) -> bool {
-    let lower = output.trim_start().to_lowercase();
+fn looks_like_execution_reply(input: &str, output: &str) -> bool {
+    let in_lower = input.trim_start().to_lowercase();
+    let out_lower = output.trim_start().to_lowercase();
     const PREFIXES: &[&str] = &[
         "конечно,",
         "конечно!",
@@ -1092,7 +1384,9 @@ fn looks_like_execution_reply(output: &str) -> bool {
         "here is",
         "here's",
     ];
-    PREFIXES.iter().any(|p| lower.starts_with(p))
+    PREFIXES
+        .iter()
+        .any(|p| out_lower.starts_with(p) && !in_lower.starts_with(p))
 }
 
 // Reject obvious semantic drift. This is a guardrail, not a proof of equivalence:
@@ -1154,5 +1448,173 @@ mod tests {
         assert!(!verify_decimal_digit_integrity("2026 500", "2026500"));
         assert!(!verify_decimal_digit_integrity("01 234", "01234"));
         assert!(!verify_decimal_digit_integrity("v1 200", "v1200"));
+    }
+
+    #[test]
+    fn verify_decimal_digit_integrity_allows_genuine_sequential_lists_and_rejects_fakes() {
+        let owner_draft = "/swarm Здаров, Раскури с Астрой, пройдись по моим правилам ОМП и антигравити найди рассинхрон - это во-первых, во-вторых, найди проблемные пайплайны, в-третьих проанализируйте контрревью, проанализируйте сессии, где они использовались уже, какой итог дало ли это качество или нет? Найдите способ оптимизации моего флоу в рабочем репозитории. Найдите мои основные проблемы, где у меня больше всего замедления и прочие проблемы.";
+        let owner_numbered = "/swarm Раскури с Астрой, пройдись по моим правилам OMP и Antigravity — найди рассинхрон.\n\n1. Найди проблемные пайплайны.\n2. Проанализируйте контрревью и сессии, где они уже использовались: дало ли это качество или нет?\n3. Найдите способ оптимизации моего флоу в рабочем репозитории.\n4. Найдите мои основные проблемы: где больше всего замедления и прочие проблемы.";
+        assert!(verify_decimal_digit_integrity(owner_draft, owner_numbered));
+        assert!(validate_output(owner_draft, owner_numbered, false).is_ok());
+
+        // Parenthesis-delimited sequential list
+        let paren_list = "Сделай:\n1) Проверь правила\n2) Проверь пайплайны\n3) Оптимизируй флоу";
+        assert!(verify_decimal_digit_integrity(
+            "Во-первых проверь правила, во-вторых пайплайны, в-третьих оптимизируй флоу",
+            paren_list
+        ));
+
+        // Loose list with sub-bullets and blank lines + real numbers preserved
+        let with_nums_in = "Во-первых проверь заказ 184 639, во-вторых проверь сумму 150 000 ₽";
+        let with_nums_ok = "1. Проверь заказ 184639:\n   - сверь статус\n\n2. Проверь сумму 150000 ₽.";
+        assert!(verify_decimal_digit_integrity(with_nums_in, with_nums_ok));
+
+        // Real numeric mutations/drops/reorders inside a numbered list are STILL rejected
+        assert!(!verify_decimal_digit_integrity(
+            with_nums_in,
+            "1. Проверь заказ 184639.\n2. Проверь сумму 150001 ₽."
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            with_nums_in,
+            "1. Проверь заказ 184639.\n2. Проверь сумму."
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            with_nums_in,
+            "1. Проверь сумму 150000 ₽.\n2. Проверь заказ 184639."
+        ));
+
+        // Two independent numbered lists in the same prompt + nested list
+        let multi_lists = "Блок А:\n1. Пункт A1\n   1. Подпункт 10\n   2. Подпункт 20\n2. Пункт A2\n\nБлок Б:\n1. Пункт B1\n2. Пункт B2";
+        assert!(verify_decimal_digit_integrity(
+            "Блок А: пункт A1 с 10 и 20, пункт A2. Блок Б: B1 и B2.",
+            multi_lists
+        ));
+
+        // Converting numbered source list to bullets preserves integrity; dropping item 2 fails
+        assert!(verify_decimal_digit_integrity(
+            "1. Проверь правила\n2. Проверь пайплайны",
+            "- Проверь правила\n- Проверь пайплайны"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "1. Проверь правила\n2. Проверь пайплайны",
+            "1. Проверь правила"
+        ));
+
+        // Non-sequential, non-1-based, mixed-delimiter, zero-padded, semver, and code-block lists are NOT stripped
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь 150 000 и 200 000",
+            "1. Проверь 150 000\n3. Проверь 200 000"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь 150 000 и 200 000",
+            "2. Проверь 150 000\n3. Проверь 200 000"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь 150 000 и 200 000",
+            "1. Проверь 150 000\n2) Проверь 200 000"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь 150 000 и 200 000",
+            "01. Проверь 150 000\n02. Проверь 200 000"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь версии",
+            "1.5 кг\n2.0 кг"
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь код",
+            "```txt\n1. keep\n2. keep\n```"
+        ));
+        // Indented fenced code block inside a numbered list item keeps the enclosing
+        // list open while still protecting digits (and fenced lists) inside the block.
+        let list_with_code = "1. Запусти:\n   ```bash\n   cargo test -j 4\n   ```\n2. Проверь логи.";
+        assert!(verify_decimal_digit_integrity(
+            "Во-первых запусти cargo test -j 4, во-вторых проверь логи",
+            list_with_code
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Во-первых запусти cargo test -j 4, во-вторых проверь логи",
+            "1. Запусти:\n   ```bash\n   cargo test -j 8\n   ```\n2. Проверь логи."
+        ));
+        assert!(!verify_decimal_digit_integrity(
+            "Во-первых запусти тест, во-вторых проверь логи",
+            "1. Запусти:\n   ```txt\n   1. inner\n   2. inner\n   ```\n2. Проверь логи."
+        ));
+        // Inline digits in source must not be lost even if output uses a numbered list
+        assert!(!verify_decimal_digit_integrity(
+            "Проверь пункты 1 и 2",
+            "1. Первый\n2. Второй"
+        ));
+    }
+
+    #[test]
+    fn validate_output_returns_structured_reasons_and_handles_think_fences_and_user_openings() {
+        assert_eq!(
+            validate_output("проверь", "   ", false),
+            Err(RejectReason::EmptyOutput)
+        );
+        assert_eq!(
+            validate_output("проверь /swarm", "проверь без команды", false),
+            Err(RejectReason::TokenDropped)
+        );
+        assert_eq!(
+            validate_output("Сумма 150 000", "Сумма 150 001", false),
+            Err(RejectReason::DecimalDigitMismatch)
+        );
+        assert_eq!(
+            validate_output("пока не пушь", "запушь изменения", false),
+            Err(RejectReason::NegationPolarityLost)
+        );
+        assert_eq!(
+            validate_output("проверь сборку", "Конечно! Проверь сборку.", false),
+            Err(RejectReason::ExecutionReplyPrefix)
+        );
+
+        // User-authored openings ("Конечно, ...", "Готово! ...") are preserved, not treated as LLM replies
+        assert_eq!(
+            validate_output("Конечно, давай завтра", "Конечно, давай завтра.", false).unwrap(),
+            "Конечно, давай завтра."
+        );
+        assert_eq!(
+            validate_output("Готово! Проверь", "Готово! Проверь.", false).unwrap(),
+            "Готово! Проверь."
+        );
+
+        // Closed leading <think>...</think> is stripped cleanly in enhance mode; unclosed or stray tag is rejected
+        assert_eq!(
+            validate_output(
+                "проверь /swarm",
+                "<think>internal reasoning</think>\nПроверь /swarm.",
+                false
+            )
+            .unwrap(),
+            "Проверь /swarm."
+        );
+        assert_eq!(
+            validate_output("проверь", "<think>truncated without close", false),
+            Err(RejectReason::ReasoningTagLeak)
+        );
+        assert_eq!(
+            validate_output("проверь", "Проверь </think> сборку", false),
+            Err(RejectReason::ReasoningTagLeak)
+        );
+        assert_eq!(
+            validate_output("проверь", "<think>hi</think>проверь", true),
+            Err(RejectReason::ReasoningTagLeak)
+        );
+
+        // Multi-codeblock outputs are not corrupted by strip_outer_fence
+        let two_blocks = "```rs\nfn a() {}\n```\nи\n```rs\nfn b() {}\n```";
+        assert_eq!(strip_outer_fence(two_blocks), two_blocks);
+
+        // Russian guillemets around slash command/path and imperative readonly rewrite pass
+        assert!(
+            validate_output(
+                "Запусти «/swarm», только разбор",
+                "Запусти «/swarm», только разбери без правок.",
+                false
+            )
+            .is_ok()
+        );
     }
 }
